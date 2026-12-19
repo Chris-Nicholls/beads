@@ -360,6 +360,26 @@ static float t60_hs_db, t60_ls_db;   /* the shelf gains they give, dB per trip *
 #define TONE_FADE_HZ         3000.0f
 int reverb_tone_two_way = 1;
 static float tone_fade = 0.0f;       /* 0 at noon .. 1 fully clockwise */
+/* ==== Low end ====
+ *   reverb_low_end, 0..1, is how much bass the reverb carries. At 0 the lows
+ *   die in about half the mids' time (reverb_t60_lo_ratio) and the output is
+ *   flat below the tilt: next to a large stone room the tail sounds thin. Up
+ *   from there, three things move together:
+ *     - the loop's low shelf goes from cutting the lows to lifting them, until
+ *       they last LOW_END_RATIO times as long as the mids. Each pass still
+ *       loses level at every frequency, so the loop stays stable;
+ *     - its corner rises from 124 Hz to LOW_END_LOOP_HZ, and the loop's DC block
+ *       drops from 12 Hz to LOW_END_DC_HZ, which at 12 Hz takes 40 Hz down
+ *       1.4 dB a second by itself;
+ *     - the output gets a first-order low shelf of LOW_END_OUT_DB, folded into
+ *       the tilt's biquad, so it costs nothing. */
+#define LOW_END_RATIO     2.6f
+#define LOW_END_T60_MAX   40.0f    /* s: past this the lows last only as long as the mids */
+#define LOW_END_LOOP_HZ   220.0f
+#define LOW_END_DC_HZ     3.0f
+#define LOW_END_OUT_DB    6.0f
+#define LOW_END_OUT_HZ    160.0f
+float reverb_low_end = 0.85f;
 /* How much faster the highs fall than the mids, dB a second: the loop's high
  * shelf over its trip. T2's taps darken at this rate (see T2_ABS_SEGS). */
 static float t2_abs_db_s = 0.0f;
@@ -807,7 +827,11 @@ void velvet_reverb_recompute_macros(void)
             reverb_fb_high_shelf_hz += tone_fade * (TONE_FADE_HZ - reverb_fb_high_shelf_hz);
         }
         t60_hs_db = mid_db * (1.0f / hi_r - 1.0f);
-        t60_ls_db = mid_db * (1.0f / reverb_t60_lo_ratio - 1.0f);
+        float lo_r = reverb_t60_lo_ratio * powf(LOW_END_RATIO / reverb_t60_lo_ratio, reverb_low_end);
+        const float lo_max = LOW_END_T60_MAX * mid_db * (-1.0f / (60.0f * LOOP_T60_REF_S));
+        if (lo_r > 1.0f && lo_r > lo_max) lo_r = lo_max > 1.0f ? lo_max : 1.0f;
+        t60_ls_db = mid_db * (1.0f / lo_r - 1.0f);
+        reverb_fb_low_shelf_hz = 124.0f + reverb_low_end * (LOW_END_LOOP_HZ - 124.0f);
     }
     t2_abs_db_s = reverb_t60_shelves_on ? -t60_hs_db * (1.0f / LOOP_T60_REF_S) : 0.0f;
 #endif
@@ -1468,6 +1492,19 @@ static void biquad_tilt(Biquad *bq, float freq, float db, float fs)
     bq->a2 = 0.0f;
 }
 #endif
+/* The same split at low_hz, lifting only what is under it by low_db, times
+ * the tilt already in bq: two first-order sections in one biquad. */
+static void biquad_add_low(Biquad *bq, float low_hz, float low_db, float fs)
+{
+    const float c = 1.0f - expf(-TWO_PI_F * low_hz / fs), p = 1.0f - c;
+    const float n0 = 1.0f + (powf(10.0f, low_db / 20.0f) - 1.0f) * c, n1 = -p, d1 = -p;
+    const float b0 = bq->b0, b1 = bq->b1, a1 = bq->a1;
+    bq->b0 = b0 * n0;
+    bq->b1 = b0 * n1 + b1 * n0;
+    bq->b2 = b1 * n1;
+    bq->a1 = a1 + d1;
+    bq->a2 = a1 * d1;
+}
 static void biquad_hpf(Biquad *bq, float freq, float fs)
 {
     float w0 = TWO_PI_F * freq / fs;
@@ -2463,7 +2500,6 @@ void velvet_reverb_init(void)
     memset(t2_seg_start_prev, 0, sizeof t2_seg_start_prev);
     t2_abs_db_s_morph = t2_abs_db_s;
     t2_abs_hz_designed = -1.0f;   /* designed at the first block */
-    pre_hp_coeff   = 1.0f - expf(-TWO_PI_F * PRE_HP_FREQ_HZ / (float)REVERB_FS_HZ);
     duck_atk_coeff = 1.0f - expf(-1.0f / (DUCK_ATK_SEC * (float)REVERB_FS_HZ));
     t0_tap_mod_phase = 0.0f;
     t0_mod_depth_last = -1.0f;
@@ -4491,7 +4527,9 @@ static void do_predelay(void)
     const float fbScaleB = (fb > 1e-6f) ? powf(fb, bbRatio - 1.0f) : 1.0f;
     /* Shelf coeffs, recomputed only on change: A's for both A lines, B's for
      * both B lines. */
-    if (reverb_fb_low_shelf_hz != last_fb_ls_hz || ls_db != last_fb_ls_db) {
+    if (reverb_fb_low_shelf_hz != last_fb_ls_hz || ls_db != last_fb_ls_db || pre_hp_coeff == 0.0f) {
+        pre_hp_coeff = 1.0f - expf(-TWO_PI_F * PRE_HP_FREQ_HZ *
+            powf(LOW_END_DC_HZ / PRE_HP_FREQ_HZ, reverb_low_end) / (float)REVERB_FS_HZ);
         biquad_lowshelf(&pre_low_shelf_a, reverb_fb_low_shelf_hz, ls_db * abRatio, (float)REVERB_FS_HZ);
         biquad_lowshelf(&pre_low_shelf_b, reverb_fb_low_shelf_hz, ls_db * bbRatio, (float)REVERB_FS_HZ);
         biquad_copy_coeffs(&pre_low_shelf_a_r, &pre_low_shelf_a);
@@ -5209,9 +5247,12 @@ static void do_finalize(void)
     if (hpf_target > 2000.0f) hpf_target = 2000.0f;
 #if REVERB_OUTPUT_TILT
     if (reverb_tilt_on) {
-        if (reverb_tilt_db != last_tilt_db || reverb_tilt_hz != last_tilt_hz) {
+        static float last_low_end = -1.0f;
+        if (reverb_tilt_db != last_tilt_db || reverb_tilt_hz != last_tilt_hz || reverb_low_end != last_low_end) {
+            last_low_end = reverb_low_end;
             last_tilt_db = reverb_tilt_db; last_tilt_hz = reverb_tilt_hz;
             biquad_tilt(&hpf_L, reverb_tilt_hz, reverb_tilt_db, (float)REVERB_CODEC_HZ);
+            biquad_add_low(&hpf_L, LOW_END_OUT_HZ, LOW_END_OUT_DB * reverb_low_end, (float)REVERB_CODEC_HZ);
             biquad_copy_coeffs(&hpf_R, &hpf_L);
         }
         last_hpf_hz = -1.0f;   /* the high-pass is designed again when the tilt goes off */
