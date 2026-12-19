@@ -54,7 +54,8 @@ PROJECT_CONFIGURATION = -DVELVET_REVERB_BEADS=1 -DREVERB_FS_HZ=24000
 
 # Also tested with latest gcc version (8.3.1). Improvement of code size, no
 # improvement of CPU use, much longer compile time.
-TOOLCHAIN_PATH ?= /usr/local/arm-4.9/
+# Homebrew's arm-none-eabi-gcc where it is installed.
+TOOLCHAIN_PATH ?= $(if $(wildcard /opt/homebrew/bin/arm-none-eabi-gcc),/opt/homebrew/,/usr/local/arm-4.9/)
 OPENOCD_BIN_PATH ?= /usr/local/openocd/0.10.0-13/bin/
 OPENOCD_SCRIPT_PATH ?= /usr/local/openocd/0.10.0-13/scripts/
 GOLDEN_FIRMWARE = beads/hardware_design/golden_firmware/beads_golden_bootloader_combo.bin
@@ -66,11 +67,25 @@ include stmlib/makefile.inc
 # stmlib value.
 CPPFLAGS = -fno-exceptions -fno-rtti -std=gnu++14
 
-# Rule for building the firmware update file
-wav:  $(TARGET_BIN)
-	python stm_audio_bootloader/qpsk/encoder.py \
+# Rule for building the firmware update file, then decoding it the way the
+# bootloader does to check it holds the firmware exactly. The encoder is the
+# Python 3 port in tools/qpsk (the submodule's is Python 2, without stm32h7).
+WAV_FILE   = build/$(TARGET)/velvet_beads.wav
+QPSK_CHECK = build/qpsk_check
+HOST_CXX  ?= c++
+
+wav:  $(WAV_FILE)
+.PHONY: wav
+
+$(WAV_FILE): $(TARGET_BIN) $(QPSK_CHECK)
+	python3 -E tools/qpsk/encode.py \
 		-t stm32h7 -k -s 48000 -b 12000 -c 6000 -p 256 \
-		$(TARGET_BIN)
+		-o $@ $(TARGET_BIN)
+	$(QPSK_CHECK) $@ $(TARGET_BIN) || (rm -f $@; false)
+
+$(QPSK_CHECK): tools/qpsk/check.cc stm_audio_bootloader/qpsk/demodulator.cc stm_audio_bootloader/qpsk/packet_decoder.cc
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) -O2 -I. -o $@ $^
 
 # Rule for dumping the settings block
 image_settings:
