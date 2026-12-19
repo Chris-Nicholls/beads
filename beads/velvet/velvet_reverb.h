@@ -108,25 +108,6 @@ extern int16_t beads_t2_ring_r_storage[T2_RING_SAMPLES];
 #define PRE_DELAY_LINE_MASK     (PRE_DELAY_LINE_SAMPLES - 1)
 #define PRE_DELAY_MAX_SAMPLES   (13800 * REVERB_RATE_MULT)  /* 0.575 s */
 
-/* The input delay (the Beads panel's pre-delay): the reverb's input, int16 as
- * it arrives, held back by up to INPUT_DELAY_MAX_S before the sustain loop
- * and the cascade, so the whole reverb comes in later. A power-of-two ring
- * per channel; the pair fills RAM_D3 on the Beads, which is what sets the
- * maximum (16384 samples = 0.683 s, less a block). */
-#define INPUT_DELAY_SAMPLES     (16384UL * REVERB_RATE_MULT)
-#define INPUT_DELAY_MASK        (INPUT_DELAY_SAMPLES - 1)
-#define INPUT_DELAY_MAX_S       0.68f
-#ifdef VELVET_REVERB_HOST
-extern int16_t host_input_delay_storage[INPUT_DELAY_SAMPLES];
-extern int16_t host_input_delay_r_storage[INPUT_DELAY_SAMPLES];
-#define INPUT_DELAY_BASE    ((uintptr_t)host_input_delay_storage)
-#define INPUT_DELAY_R_BASE  ((uintptr_t)host_input_delay_r_storage)
-#elif defined(VELVET_REVERB_BEADS)
-extern int16_t beads_input_delay_storage[INPUT_DELAY_SAMPLES];
-extern int16_t beads_input_delay_r_storage[INPUT_DELAY_SAMPLES];
-#define INPUT_DELAY_BASE    ((uintptr_t)beads_input_delay_storage)
-#define INPUT_DELAY_R_BASE  ((uintptr_t)beads_input_delay_r_storage)
-#endif
 #define PRE_MOD_MAX_SAMPLES     (720 * REVERB_RATE_MULT)    /* 0.030 s (depth = 1 swing) */
 
 /* Two loops (A, the shorter, and B), each a pair of lines, left and right. */
@@ -283,8 +264,14 @@ uint32_t velvet_reverb_blocks_done(void);
  * the main loop had not taken the last ones, and output blocks replayed
  * because none was ready. Both stay 0 while it keeps up. */
 void velvet_reverb_overruns(uint32_t *drops, uint32_t *misses);
-int16_t velvet_reverb_out_left(void);
-int16_t velvet_reverb_out_right(void);
+/* The wet, in int16 units; it can pass full scale when the wet gain set below
+ * is under 1. */
+float velvet_reverb_out_left(void);
+float velvet_reverb_out_right(void);
+/* The gain the caller applies to the wet (its mix knob), so the wet's limiter
+ * and soft knee put its peaks at full scale where it is heard rather than
+ * here. 1 (the default) keeps the wet under full scale here. */
+void velvet_reverb_set_wet_gain(float g);
 
 void velvet_reverb_poll(void);
 
@@ -309,9 +296,9 @@ void velvet_reverb_apply_density_macro(float v);
  * sustain loop's feedback, the taps' decay slowing with it so the loop's
  * repeats stay hidden, up to full sustain at the top. */
 void velvet_reverb_apply_size_macro   (float v);
-/* The input delay, 0..1: 0 to INPUT_DELAY_MAX_S on a square law, so the
- * short times get most of the travel. */
-void velvet_reverb_set_input_delay(float v);
+/* Grain length (Density's bottom half, see GRAIN_U), 0..1: GRAIN_LEN_MIN_S to
+ * GRAIN_LEN_MAX_S, exponentially. */
+void velvet_reverb_set_grain_size(float v);
 
 /* Pitch shift on the reverb feed, taken off the sustain engine's lines so it
  * is shifted once (a fixed offset, not shimmer). set_pitch takes semitones,

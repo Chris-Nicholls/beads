@@ -10,12 +10,13 @@
 //   TIME knob           The space and its decay together: up to noon the
 //                       reverb's taps spread longer, past noon the sustain
 //                       loop's feedback rises (its repeats kept under the
-//                       taps), to full sustain at the top
-//   SIZE knob           Pre-delay: the whole reverb comes in up to 0.68 s after
-//                       the dry signal (square law, short times get the
-//                       travel)
+//                       taps), to full sustain at the top. The wet level
+//                       rises as TIME comes down (up to 3.2 dB) so played
+//                       material keeps its level
+//   SIZE knob           Grain length, 25 ms to 3 s, for the grains DENSITY
+//                       plays below 3 o'clock
 //   Each knob's attenuverter and CV input go with it: TIME's set the space
-//   and decay, SIZE's the pre-delay.
+//   and decay, SIZE's the grain length.
 //   SHAPE knob          Tone macro
 //   TIME, SIZE, SHAPE and PITCH each have an attenuverter and a CV input, which
 //   work as on Beads (RandomizedParameter): with the CV jack patched, clockwise
@@ -24,16 +25,25 @@
 //   walk whose depth grows either side of noon, fast clockwise and slow
 //   counter-clockwise; PITCH's, clockwise, makes octave jumps instead (see
 //   OctaveJumps). Patching is sensed by Beads' normalization probe.
-//   DENSITY knob        Density macro (+ DENSITY CV), in two halves. Down
-//                       from fully clockwise (the full set, the DLD's sound)
-//                       the start of the tail thins first: it begins as a few
-//                       separate echoes and builds up to full density, over a
-//                       longer build-up the further it turns. Over the bottom
-//                       half the whole tail thins, to one tap per stage; the
-//                       sustain loop's echoes thin to a single train, each
-//                       pass of the loop takes its own, longer length, so the
-//                       sparse echoes never fall into a beat, and the stereo
-//                       width narrows so they don't ping-pong.
+//   DENSITY knob        Density macro (+ DENSITY CV). Down from fully
+//                       clockwise (the full set, the DLD's sound) to 3
+//                       o'clock the start of the tail thins first: it begins
+//                       as a few separate echoes and builds up to full
+//                       density, over a longer build-up the further it turns.
+//                       Below 3 o'clock the last stage plays grains instead:
+//                       short pieces of the last few seconds (SIZE sets their
+//                       length), each from a random moment and place, fewer
+//                       overlapping the further it turns (about 8 at 3
+//                       o'clock, 2 at the bottom), while the early stages
+//                       thin to one tap so each grain is crisp. The sustain
+//                       loop's lines lengthen and the reverb reads them at a
+//                       random point that moves every pass or so, so their
+//                       echoes, pitch-shifted ones too, come at uneven times
+//                       rather than a beat; its
+//                       two lines stop blurring into each other (none by 10
+//                       o'clock) and the stereo width narrows. The knob's
+//                       law is in
+//                       velvet_reverb_apply_density_macro.
 //   DRY/WET knob        The output mix, after the reverb: an equal-power
 //                       crossfade from all dry (fully counter-clockwise) to all
 //                       reverb (fully clockwise), both -3 dB at noon. The
@@ -47,7 +57,7 @@
 //                       blend, fully clockwise only the shifted feed
 //   FREEZE button/gate  Freezes the sustain loop: no new input, no decay.
 //                       New input skips the loop and goes straight to the
-//                       reverb's taps (after SIZE's pre-delay). The button
+//                       reverb's taps. The button
 //                       latches; the gate freezes while high. The button
 //                       lights while frozen.
 //   SEED button/gate    Reverse: the sustain loop is read backwards into the
@@ -109,7 +119,6 @@ const int kBlockRate = 4000;
 // NOLOAD (never cleared at start-up); velvet_reverb_init() zeroes them.
 //   RAM_D1 (512 KiB): the two T2 rings, 256 KiB each at 24 kHz.
 //   RAM_D2 (256 KiB): the four float sustain-loop lines, 64 KiB each.
-//   RAM_D3 (64 KiB): the two int16 input delay rings (SIZE's pre-delay), 32 KiB each.
 // The left T0/T1 rings and all other reverb state are ordinary .bss (DTCM);
 // the right T0/T1 rings are in ITCM (see velvet_reverb.c).
 int16_t beads_t2_ring_storage[T2_RING_SAMPLES] __attribute__ ((section (".ramd1")));
@@ -118,8 +127,6 @@ float beads_predelay_a_storage[PRE_DELAY_LINE_SAMPLES] __attribute__ ((section (
 float beads_predelay_b_storage[PRE_DELAY_LINE_SAMPLES] __attribute__ ((section (".ramd2")));
 float beads_predelay_a_r_storage[PRE_DELAY_LINE_SAMPLES] __attribute__ ((section (".ramd2")));
 float beads_predelay_b_r_storage[PRE_DELAY_LINE_SAMPLES] __attribute__ ((section (".ramd2")));
-int16_t beads_input_delay_storage[INPUT_DELAY_SAMPLES] __attribute__ ((section (".ramd3")));
-int16_t beads_input_delay_r_storage[INPUT_DELAY_SAMPLES] __attribute__ ((section (".ramd3")));
 
 // CPU readout, refreshed once a second, for reading over SWD without
 // stopping the module (st-flash --hot-plug read; see the address of
@@ -154,7 +161,7 @@ Switches switches;
 volatile bool ready = false;
 
 // Written by the audio callback, read by the main loop.
-volatile float predelay_target = 0.0f;
+volatile float grain_size_target = 0.3f;
 volatile float size_target = 0.5f;
 volatile float tone_target = 0.5f;
 volatile float density_target = 1.0f;
@@ -370,7 +377,7 @@ void Process(
 
   RandomizedParameter p;
   // TIME's knob, attenuverter and CV set the space and decay; SIZE's the
-  // pre-delay.
+  // grain length.
   p.base = cv_reader.pot(POTS_ADC_CHANNEL_TIME);
   p.attenuverter = cv_reader.pot(POTS_ADC_CHANNEL_TIME_AMOUNT);
   p.has_cv = !nd.normalized(NORMALIZATION_DETECTOR_CHANNEL_TIME_CV);
@@ -381,7 +388,7 @@ void Process(
   p.attenuverter = cv_reader.pot(POTS_ADC_CHANNEL_SIZE_AMOUNT);
   p.has_cv = !nd.normalized(NORMALIZATION_DETECTOR_CHANNEL_SIZE_CV);
   p.cv = cv_reader.cv(CV_ADC_CHANNEL_SIZE);
-  predelay_target = p.value(&size_walk, size, 1.0f, true);
+  grain_size_target = p.value(&size_walk, size, 1.0f, true);
 
   p.base = cv_reader.pot(POTS_ADC_CHANNEL_SHAPE);
   p.attenuverter = cv_reader.pot(POTS_ADC_CHANNEL_SHAPE_AMOUNT);
@@ -510,6 +517,8 @@ void UpdateMix() {
   t = std::min(std::max(t, 0.0f), 1.0f);
   dry_gain = t >= 1.0f ? 0.0f : cosf(t * 1.5707963f);
   wet_gain = sinf(t * 1.5707963f);
+  // The reverb limits the wet where it is heard, after this gain.
+  velvet_reverb_set_wet_gain(wet_gain);
 }
 
 void Init() {
@@ -595,7 +604,7 @@ int main(void) {
     // The macro setters only store a target (with a dead-band); the reverb
     // picks the change up inside poll, so calling them every pass is cheap.
     velvet_reverb_apply_size_macro(size_target);
-    velvet_reverb_set_input_delay(predelay_target);
+    velvet_reverb_set_grain_size(grain_size_target);
     velvet_reverb_apply_tone_macro(tone_target);
     velvet_reverb_apply_density_macro(density_target);
     velvet_reverb_set_pitch(pitch_target);
