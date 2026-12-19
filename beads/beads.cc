@@ -17,7 +17,9 @@
 //                       plays below 3 o'clock
 //   Each knob's attenuverter and CV input go with it: TIME's set the space
 //   and decay, SIZE's the grain length.
-//   SHAPE knob          Tone macro
+//   SHAPE knob          Tone, full bright at noon. Counter-clockwise dulls the
+//                       whole reverb, its start included; clockwise it still
+//                       starts bright and its highs die away faster and faster
 //   TIME, SIZE, SHAPE and PITCH each have an attenuverter and a CV input, which
 //   work as on Beads (RandomizedParameter): with the CV jack patched, clockwise
 //   scales the CV and counter-clockwise lets the CV set an amount of random

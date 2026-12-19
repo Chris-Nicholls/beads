@@ -344,6 +344,22 @@ float reverb_t60_hi_ratio_max = 0.53f;
 float reverb_t60_lo_ratio     = 0.49f;
 static float t60_hs_db, t60_ls_db;   /* the shelf gains they give, dB per trip */
 #endif
+/* ==== Two-way Tone ====
+ *   While reverb_tone_two_way is on, TONE is full bright at noon and darkens
+ *   either way:
+ *     - counter-clockwise runs the one-way law, from its top at noon to its
+ *       bottom: the output low-pass closes and the highs decay faster
+ *       together, so the whole reverb is duller, its start included;
+ *     - clockwise leaves the output low-pass open and only shortens the highs'
+ *       decay, from reverb_t60_hi_ratio_max of the mids' at noon to
+ *       TONE_FADE_RATIO_MIN, so it starts bright and darkens as it decays.
+ *   Both sides start from the same settings at noon, so crossing it is
+ *   smooth. The shelf corner rises to TONE_FADE_HZ clockwise: lower, it takes
+ *   the mids with it at these rates. */
+#define TONE_FADE_RATIO_MIN  0.06f
+#define TONE_FADE_HZ         3000.0f
+int reverb_tone_two_way = 1;
+static float tone_fade = 0.0f;       /* 0 at noon .. 1 fully clockwise */
 /* How much faster the highs fall than the mids, dB a second: the loop's high
  * shelf over its trip. T2's taps darken at this rate (see T2_ABS_SEGS). */
 static float t2_abs_db_s = 0.0f;
@@ -687,7 +703,7 @@ static const macro_param_id_t density_params[] = {
 #define MACRO_SIZE   2
 #define NUM_MACROS   3
 static macro_t reverb_macros[NUM_MACROS] = {
-    { 0.77f, M_COUNT(tone_params),    tone_params    },
+    { 0.385f, M_COUNT(tone_params),   tone_params    },   /* two-way; 0.77 of the one-way law */
     { 1.00f, M_COUNT(density_params), density_params },   /* full density: the DLD's sound */
     { SIZE_TAPS_U, M_COUNT(size_params), size_params },
 };
@@ -701,9 +717,18 @@ static volatile uint8_t macros_dirty = 1;   /* force initial recompute */
 
 void velvet_reverb_recompute_macros(void)
 {
+    float tone_t = 1.0f;       /* TONE on the one-way law */
     for (int m = 0; m < NUM_MACROS; m++) {
         float u = reverb_macros[m].value;
         if (u < 0.0f) u = 0.0f; if (u > 1.0f) u = 1.0f;
+        if (m == MACRO_TONE) {
+            tone_fade = 0.0f;
+            if (reverb_tone_two_way) {
+                if (u > 0.5f) tone_fade = 2.0f * u - 1.0f;
+                u = u < 0.5f ? 2.0f * u : 1.0f;
+            }
+            tone_t = u;
+        }
         const macro_param_id_t *pids = reverb_macros[m].params;
         int n = reverb_macros[m].num_params;
         for (int i = 0; i < n; i++) {
@@ -775,8 +800,12 @@ void velvet_reverb_recompute_macros(void)
     if (fb > 0.999f) fb = 0.999f;
     if (fb > 0.0f) {
         float mid_db = 20.0f * log10f(fb);
-        float t = reverb_macros[MACRO_TONE].value;
-        float hi_r = reverb_t60_hi_ratio_min * powf(reverb_t60_hi_ratio_max / reverb_t60_hi_ratio_min, t);
+        float hi_r = reverb_t60_hi_ratio_min * powf(reverb_t60_hi_ratio_max / reverb_t60_hi_ratio_min, tone_t);
+        if (tone_fade > 0.0f) {
+            const float x = 1.0f - tone_fade;
+            hi_r = TONE_FADE_RATIO_MIN * powf(reverb_t60_hi_ratio_max / TONE_FADE_RATIO_MIN, x * sqrtf(x));
+            reverb_fb_high_shelf_hz += tone_fade * (TONE_FADE_HZ - reverb_fb_high_shelf_hz);
+        }
         t60_hs_db = mid_db * (1.0f / hi_r - 1.0f);
         t60_ls_db = mid_db * (1.0f / reverb_t60_lo_ratio - 1.0f);
     }
