@@ -25,20 +25,23 @@
 //   scales the CV and counter-clockwise lets the CV set an amount of random
 //   modulation; with it unpatched the knob is an attenurandomizer, a random
 //   walk whose depth grows either side of noon, fast clockwise and slow
-//   counter-clockwise. PITCH's, unpatched, drifts the pitch
-//   counter-clockwise and makes octave jumps clockwise (see OctaveJumps); with
-//   DENSITY below 1:30 each grain has its own instead, a spread of up to 12
-//   semitones either way or a chance of an octave jump.
+//   counter-clockwise. PITCH's, unpatched, is for the grains
+//   instead (DENSITY below 3 o'clock): counter-clockwise spreads the shifted
+//   ones over up to 12 semitones either way, each its own pitch (this makes
+//   grains of the shifted sound at any DENSITY); clockwise sets the chance
+//   that a grain takes PITCH's interval, none at noon to all of them fully
+//   clockwise, over and above the share REVERB shifts.
 //   Patching is sensed by Beads' normalization probe.
 //   DENSITY knob        Density macro (+ DENSITY CV). Down from fully
 //                       clockwise (the full set, the DLD's sound) to 3
 //                       o'clock the start of the tail thins first: it begins
 //                       as a few separate echoes and builds up to full
 //                       density, over a longer build-up the further it turns.
-//                       Below 3 o'clock the last stage turns gradually into
-//                       grains, wholly so for the loud part of the tail by
-//                       about 1:30 and for its quiet end by noon:
-//                       short pieces of the last few seconds (SIZE sets their
+//                       Below 3 o'clock the reverb's feed turns gradually
+//                       into grains, wholly by about 1:30, and from there to
+//                       noon the last stage closes to a single echo, so they
+//                       go from sounding inside the reverb to standing alone:
+//                       short pieces of the last 0.6 s (SIZE sets their
 //                       length), each from a random moment and place, fewer
 //                       overlapping the further it turns (about 8 at 3
 //                       o'clock, 3.5 at noon; from 11:30 down they leave
@@ -61,10 +64,9 @@
 //   PITCH knob          Pitch shift, on Beads' own detented interval law (0, 1,
 //                       3, 4, 7, 12 semitones either way), + the PITCH CV
 //                       input, 1 V/oct with its attenuverter fully clockwise,
-//                       together held to ±12. With DENSITY from 1:30 up it
-//                       shifts the reverb's feed, so the shifted reverb is as
-//                       smooth as the plain one; below that, single grains,
-//                       each keeping the pitch it starts with
+//                       together held to ±12. It shifts the reverb's feed,
+//                       so the dense reverb is as smooth shifted as plain;
+//                       each grain keeps the pitch it starts with
 //   REVERB knob         Level of the shifted sound: 0 none, noon an equal
 //                       blend, fully clockwise only shifted
 //   FREEZE button/gate  Freezes the sustain loop: no new input, no decay.
@@ -131,6 +133,7 @@ const int kBlockRate = 4000;
 // NOLOAD (never cleared at start-up); velvet_reverb_init() zeroes them.
 //   RAM_D1 (512 KiB): the two T2 rings, 256 KiB each at 24 kHz.
 //   RAM_D2 (256 KiB): the four float sustain-loop lines, 64 KiB each.
+//   RAM_D3 (64 KiB): the feed's tape, 32 KiB a side.
 // The left T0/T1 rings and all other reverb state are ordinary .bss (DTCM);
 // the right T0/T1 rings are in ITCM (see velvet_reverb.c).
 int16_t beads_t2_ring_storage[T2_RING_SAMPLES] __attribute__ ((section (".ramd1")));
@@ -139,6 +142,7 @@ float beads_predelay_a_storage[PRE_DELAY_LINE_SAMPLES] __attribute__ ((section (
 float beads_predelay_b_storage[PRE_DELAY_LINE_SAMPLES] __attribute__ ((section (".ramd2")));
 float beads_predelay_a_r_storage[PRE_DELAY_LINE_SAMPLES] __attribute__ ((section (".ramd2")));
 float beads_predelay_b_r_storage[PRE_DELAY_LINE_SAMPLES] __attribute__ ((section (".ramd2")));
+int16_t beads_feed_tape_storage[2][FEED_TAPE_SAMPLES] __attribute__ ((section (".ramd3")));
 
 // CPU readout, refreshed once a second, for reading over SWD without
 // stopping the module (st-flash --hot-plug read; see the address of
@@ -179,9 +183,8 @@ volatile float tone_target = 0.5f;
 volatile float density_target = 1.0f;
 volatile float pitch_target = 0.0f;
 volatile float pitch_mix_target = 0.0f;
-volatile float pitch_drift_target = 0.0f;
 volatile float pitch_spread_target = 0.0f;
-volatile float pitch_octaves_target = 0.0f;
+volatile float pitch_chance_target = 0.0f;
 volatile bool freeze_latched = false;
 volatile bool frozen = false;
 volatile bool reverse_latched = false;
@@ -314,50 +317,6 @@ static inline int16_t SaturateInt16(float x) {
 RandomWalkModulation time_walk, size_walk, shape_walk, pitch_walk;
 const float kWalkFrequency = 0.2f / float(kSampleRate);
 
-// PITCH's attenurandomizer clockwise of noon (jack unpatched): instead of a
-// drift, the feed's pitch jumps an octave up or down and comes back. The amount sets
-// how often (a mean gap from kJumpGapMaxS down to kJumpGapMinS, random
-// between jumps) and for how long (kJumpHoldMinS up to kJumpHoldMaxS, give or
-// take a third). A jump that would leave the reverb's +/-12 semitones goes
-// the other way.
-const float kJumpGapMaxS = 16.0f, kJumpGapMinS = 1.0f;
-const float kJumpHoldMinS = 0.12f, kJumpHoldMaxS = 1.5f;
-
-class OctaveJumps {
- public:
-  void Init() { wait_ = hold_ = 0; offset_ = 0.0f; }
-
-  // Advances n codec frames; returns the jump offset in semitones.
-  float Process(float amount, float base, size_t n) {
-    if (amount <= 0.0f) { Init(); return 0.0f; }
-    if (hold_ > 0) {
-      hold_ -= static_cast<int32_t>(n);
-      if (hold_ <= 0) { offset_ = 0.0f; wait_ = DrawGap(amount); }
-      return offset_;
-    }
-    if (wait_ <= 0) wait_ = DrawGap(amount);   // just engaged
-    wait_ -= static_cast<int32_t>(n);
-    if (wait_ <= 0) {
-      offset_ = stmlib::Random::GetFloat() < 0.5f ? 12.0f : -12.0f;
-      if (base + offset_ > 12.0f || base + offset_ < -12.0f) offset_ = -offset_;
-      const float hold = kJumpHoldMinS * powf(kJumpHoldMaxS / kJumpHoldMinS, amount) *
-          (0.67f + 0.66f * stmlib::Random::GetFloat());
-      hold_ = static_cast<int32_t>(hold * float(kSampleRate));
-    }
-    return offset_;
-  }
-
- private:
-  static int32_t DrawGap(float amount) {
-    const float mean = kJumpGapMaxS * powf(kJumpGapMinS / kJumpGapMaxS, amount);
-    const float u = 1.0f - stmlib::Random::GetFloat();   // (0, 1]
-    return static_cast<int32_t>(-logf(u) * mean * float(kSampleRate));
-  }
-  int32_t wait_, hold_;
-  float offset_;
-};
-OctaveJumps octave_jumps;
-
 // The normalization probe is audible on unpatched audio inputs, and the
 // detector needs a few decisions to settle, so the output stays muted for a
 // moment at start-up, as on Beads (codec_transition_frames).
@@ -419,22 +378,14 @@ void Process(
   p.attenuverter = cv_reader.pot(POTS_ADC_CHANNEL_PITCH_AMOUNT);
   p.has_cv = !nd.normalized(NORMALIZATION_DETECTOR_CHANNEL_PITCH_CV);
   p.cv = cv_reader.cv(CV_ADC_CHANNEL_PITCH);
-  // Unpatched, the attenurandomizer drifts the shifted feed's pitch counter-
-  // clockwise and makes it jump octaves clockwise. The grains have their own
-  // randomness in its place: a spread (cubed, so a gentle detune at first), or
-  // the chance of an octave jump.
+  // Unpatched, the attenurandomizer sets the grains' own randomness: counter-
+  // clockwise a spread of pitches (cubed, so a gentle detune at first),
+  // clockwise the chance that a grain takes PITCH's interval, on top of the
+  // share REVERB shifts.
   const float a = p.has_cv ? 0.0f : p.attenuverter;
-  const float jump = octave_jumps.Process(a, p.base, size);
-  if (p.has_cv) {
-    pitch_target = p.value(&pitch_walk, size, 12.0f, false);
-    pitch_drift_target = 0.0f;
-  } else {
-    pitch_target = p.base;
-    pitch_drift_target = a > 0.0f
-        ? jump : p.value(&pitch_walk, size, 12.0f, false) - p.base;
-  }
+  pitch_target = p.has_cv ? p.value(&pitch_walk, size, 12.0f, false) : p.base;
   pitch_spread_target = a < 0.0f ? -12.0f * a * a * a : 0.0f;
-  pitch_octaves_target = a > 0.0f ? a : 0.0f;
+  pitch_chance_target = a > 0.0f ? a : 0.0f;
 
   // As on Beads, an unpatched DENSITY input is ignored (it carries the probe).
   float density = cv_reader.pot(POTS_ADC_CHANNEL_DENSITY);
@@ -566,7 +517,6 @@ void Init() {
   size_walk.Init(kWalkFrequency);
   shape_walk.Init(kWalkFrequency);
   pitch_walk.Init(kWalkFrequency);
-  octave_jumps.Init();
 
   wet_fx_init(float(kSampleRate));
   velvet_reverb_init();
@@ -634,8 +584,7 @@ int main(void) {
     velvet_reverb_apply_density_macro(density_target);
     velvet_reverb_set_pitch(pitch_target);
     velvet_reverb_set_pitch_mix(pitch_mix_target);
-    velvet_reverb_set_pitch_drift(pitch_drift_target);
-    velvet_reverb_set_pitch_random(pitch_spread_target, pitch_octaves_target);
+    velvet_reverb_set_pitch_random(pitch_spread_target, pitch_chance_target);
     velvet_reverb_set_freeze(frozen);
     velvet_reverb_set_reverse(reversed);
     UpdateMix();

@@ -95,6 +95,16 @@ extern int16_t beads_t2_ring_r_storage[T2_RING_SAMPLES];
 #define T1_RING_SAMPLES  (16384UL * REVERB_RATE_MULT)
 #define T1_RING_MASK     (T1_RING_SAMPLES - 1)
 
+/* ---- The feed's tape ----
+ * What the sustain engine gives the cascade, stereo int16, for the read heads
+ * between them (steady pitch shift and grains): 0.68 s. On Beads it fills
+ * SRAM4 (RAM_D3, 64 KiB), defined in beads.cc. */
+#define FEED_TAPE_SAMPLES  (16384UL * REVERB_RATE_MULT)
+#define FEED_TAPE_MASK     (FEED_TAPE_SAMPLES - 1)
+#ifndef VELVET_REVERB_HOST
+extern int16_t beads_feed_tape_storage[2][FEED_TAPE_SAMPLES];
+#endif
+
 /* ---- Pre-delay sustain-engine lines ----
  * Two modulated, damped feedback delay lines sit IN FRONT of the velvet
  * cascade (replacing the old per-stage/global recirculation). They store
@@ -102,8 +112,8 @@ extern int16_t beads_t2_ring_r_storage[T2_RING_SAMPLES];
  * doesn't accumulate int16 quantisation noise. On Beads they sit in RAM_D2
  * (2 × 64 KiB at 24 kHz). Line length is a power of two so the read/write
  * wraps are a cheap mask; it covers PRE_DELAY_MAX plus the modulation's
- * reach (up to 230 samples) and the pitch heads' crossfade room (a reverse
- * head at 2x, finishing its 25 ms crossfade, falls ~1900 behind a loop). */
+ * reach (up to 230 samples) and the reverse heads' crossfade room (one
+ * finishing its 25 ms crossfade falls ~1200 behind a loop). */
 #define PRE_DELAY_LINE_SAMPLES  (16384UL * REVERB_RATE_MULT)
 #define PRE_DELAY_LINE_MASK     (PRE_DELAY_LINE_SAMPLES - 1)
 #define PRE_DELAY_MAX_SAMPLES   (13800 * REVERB_RATE_MULT)  /* 0.575 s */
@@ -300,23 +310,21 @@ void velvet_reverb_apply_size_macro   (float v);
  * GRAIN_LEN_MAX_S, exponentially. */
 void velvet_reverb_set_grain_size(float v);
 
-/* Pitch shift. While steady taps sound (Density from 1:30 up) it shifts the
- * reverb feed, taken off the sustain engine's lines, and the whole cascade
- * smooths it; below that each shifted grain is a read head of its own and
- * keeps the pitch it starts with. Either way the sound is shifted once (a
- * fixed offset, not shimmer).
+/* Pitch shift, by read heads on the reverb's feed, ahead of the cascade: the
+ * dense reverb is shifted as smoothly as the plain one sounds, and each grain
+ * (Density below 3 o'clock) keeps the pitch it starts with. The sound is
+ * shifted once (a fixed offset, not shimmer).
  * set_pitch takes semitones, -12..+12, and may move freely (a 1 V/oct input):
- * the feed glides with a ~5 ms time constant, and the grains that start next
- * take it. set_pitch_mix sets the shifted share, 0 = none, 0.5 = equal, 1 =
- * shifted only. set_pitch_drift moves the feed's pitch alone, in semitones.
- * set_pitch_random gives each shifted grain a pitch of its own: up to spread
- * semitones either way, evenly, and an octave up or down with a chance of
- * octaves (0..1). All sums are held to ±12. set_octave is the DLD's switch:
- * ±1 = an octave at the equal blend, 0 = off. */
+ * the steady reverb glides with a ~5 ms time constant, and the grains that
+ * start next take it. set_pitch_mix sets the shifted share, 0 = none, 0.5 =
+ * equal, 1 = shifted only. set_pitch_random is for grains: spread gives each
+ * shifted one a pitch up to that many semitones either way, evenly, the sum
+ * held to ±12; chance (0..1) shifts that share of the grains the mix leaves
+ * unshifted. set_octave is the DLD's switch: ±1 = an octave at the equal
+ * blend, 0 = off. */
 void velvet_reverb_set_pitch(float semitones);
 void velvet_reverb_set_pitch_mix(float mix);
-void velvet_reverb_set_pitch_drift(float semitones);
-void velvet_reverb_set_pitch_random(float spread, float octaves);
+void velvet_reverb_set_pitch_random(float spread, float chance);
 void velvet_reverb_set_octave(int8_t octave);
 /* Freeze: the sustain loop holds what it has, taking no new input and not
  * decaying, while the cascade keeps reverberating it. Ramps over ~20 ms. */
