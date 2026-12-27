@@ -38,7 +38,9 @@
 //                       short pieces of the last few seconds (SIZE sets their
 //                       length), each from a random moment and place, fewer
 //                       overlapping the further it turns (about 8 at 3
-//                       o'clock, 2 at the bottom), while the early stages
+//                       o'clock, 3.5 at noon; from 11:30 down they leave
+//                       gaps, to one every ten grain lengths, 6 s at most,
+//                       at the bottom), while the early stages
 //                       thin to one tap so each grain is crisp. The sustain
 //                       loop's lines lengthen and the reverb reads them at a
 //                       random point that moves every pass or so, so their

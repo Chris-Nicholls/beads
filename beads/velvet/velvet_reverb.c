@@ -910,11 +910,16 @@ static float width_target = 1.0f, width_morph = 1.0f;   /* x REVERB_STEREO_WIDTH
  * output, what T2 reads), each from a different moment, rather than whole
  * delayed copies of it.
  *   - Density sets how many grains overlap: grain_overlap is the average
- *     number sounding at once, from GRAIN_OVERLAP_MIN at the bottom of the
- *     knob to GRAIN_OVERLAP_MAX at GRAIN_U, where they merge into the
- *     continuous taps. The floor is 2, the fewest that never leave a gap: a
- *     lone Hann grain a quarter of the time, as it was, left a continuous
- *     input silent or 6 dB down 80% of the time, heard as pulsing. Grains start at
+ *     number sounding at once. It falls from GRAIN_OVERLAP_MAX at GRAIN_U,
+ *     where they merge into the continuous taps, to 3.5 at GRAIN_SPARSE_U
+ *     (noon), and from there faster, to GRAIN_OVERLAP_MIN at the bottom.
+ *     GRAIN_OVERLAP_FULL, 2, is the fewest that never leave a gap; below it
+ *     (about 11:30) there is silence between grains, more and more of it.
+ *     The grains then keep the level they have at 2, so the wet gets quieter
+ *     on average as they get rarer, not each grain louder, and their timing
+ *     gets looser (GRAIN_JITTER_SPARSE), or the lone grains would tick. The
+ *     mean gap stops at GRAIN_GAP_MAX_S however long the grains. Otherwise
+ *     grains start at
  *     grain_overlap / grain_len_s a second, so the overlap, and with it the
  *     level and the texture, holds as SIZE changes the length: short grains
  *     come thick and fast, long ones few and far between.
@@ -936,7 +941,7 @@ static float width_target = 1.0f, width_morph = 1.0f;   /* x REVERB_STEREO_WIDTH
  *     taps, so they add in power, and the squares of sine windows half a
  *     length apart sum to a constant (Hann's dip 3 dB between them).
  *   - Overlapping grains share the continuous taps' energy, so the level
- *     holds at any overlap.
+ *     holds at any overlap down to GRAIN_OVERLAP_FULL.
  * Steady taps and grains are one set of gains, not two mixed: T2's energy is
  * a fixed sum, and over the top GRAIN_FADE_U of the grains' range Density
  * moves it from the steady taps to the grains. Each tap's gain is the root of
@@ -949,13 +954,17 @@ static float width_target = 1.0f, width_morph = 1.0f;   /* x REVERB_STEREO_WIDTH
 #define GRAIN_U          DENSITY_BUILD_U
 #define GRAIN_FADE_U     0.15f
 #define GRAIN_TAIL_U     0.2f      /* the quiet taps' steady share is gone here (noon) */
-#define GRAIN_OVERLAP_MIN 2.0f     /* grains sounding at once, at the bottom */
+#define GRAIN_OVERLAP_MIN 0.1f     /* grains sounding at once, at the bottom */
+#define GRAIN_OVERLAP_FULL 2.0f    /* the fewest that leave no gap */
+#define GRAIN_SPARSE_U   0.2f      /* they thin faster below this (noon) */
+#define GRAIN_GAP_MAX_S  6.0f      /* the longest mean gap between starts */
 #define GRAIN_OVERLAP_MAX 8.0f     /* at GRAIN_U */
 #define GRAIN_LEN_MIN_S  0.025f
 #define GRAIN_LEN_MAX_S  3.0f
 #define GRAIN_VOICES     32
 #define GRAIN_SPREAD     0.7f      /* of the way to either side */
 #define GRAIN_JITTER     0.25f     /* of each gap between grain starts */
+#define GRAIN_JITTER_SPARSE 0.8f   /* the same, at GRAIN_OVERLAP_MIN */
 #define GRAIN_RANGE_DB   12.0f     /* the quietest tap a grain plays, under the loudest */
 /* Grains (see GRAIN_U): their share of T2 against its continuous taps, how
  * many sound at once on average, and their length (SIZE). */
@@ -972,7 +981,7 @@ typedef struct {
 } GrainVoice;
 static GrainVoice grain_voice[GRAIN_VOICES];
 static int grain_count;
-static float grain_next_s;            /* until the next grain starts */
+static float grain_next;              /* until the next grain starts, in mean gaps */
 static uint32_t grain_last_block;
 static uint32_t grain_seed = 0x2545F491u;
 
@@ -1006,14 +1015,16 @@ void velvet_reverb_apply_density_macro(float v)
     width_target = 1.0f - (1.0f - DENSITY_WIDTH_MIN) * x;
     /* Grains below GRAIN_U, taking over from the steady taps across its top
      * GRAIN_FADE_U, the quiet end of the tail last (GRAIN_TAIL_U); their
-     * overlap falls exponentially from GRAIN_OVERLAP_MAX there to
-     * GRAIN_OVERLAP_MIN. */
+     * overlap falls exponentially from GRAIN_OVERLAP_MAX there, and faster
+     * below GRAIN_SPARSE_U, to GRAIN_OVERLAP_MIN. */
     x = (GRAIN_U - v) * (1.0f / GRAIN_FADE_U);
     grain_mix_target = x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
     x = (v - GRAIN_TAIL_U) * (1.0f / (GRAIN_U - GRAIN_TAIL_U));
     grain_tail_target = x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
-    const float r = v < GRAIN_U ? v * (1.0f / GRAIN_U) : 1.0f;
-    grain_overlap = GRAIN_OVERLAP_MIN * powf(GRAIN_OVERLAP_MAX / GRAIN_OVERLAP_MIN, r);
+    const float r = v < GRAIN_SPARSE_U ? GRAIN_SPARSE_U / GRAIN_U : v < GRAIN_U ? v * (1.0f / GRAIN_U) : 1.0f;
+    float ov = GRAIN_OVERLAP_FULL * powf(GRAIN_OVERLAP_MAX / GRAIN_OVERLAP_FULL, r);
+    if (v < GRAIN_SPARSE_U) ov = GRAIN_OVERLAP_MIN * powf(ov / GRAIN_OVERLAP_MIN, v * (1.0f / GRAIN_SPARSE_U));
+    grain_overlap = ov;
 }
 
 void velvet_reverb_set_grain_size(float v)
@@ -2550,7 +2561,7 @@ void velvet_reverb_init(void)
     grain_tail_morph = grain_tail_target;
     time_gain = time_gain_target;
     grain_count = 0;
-    grain_next_s = 0.0f;
+    grain_next = 0.0f;
     grain_last_block = 0;
 
     /* Pre-compute the exponential envelope LUT — exp(-9.21034 × frac) gives
@@ -3153,8 +3164,16 @@ static void grains_run(const float *pick, int n, float *wl, float *wr)
     grain_count = k;
     float cum[MAX_T2_TAPS], total = 0.0f;
     for (int t = 0; t < n; t++) { total += pick[t]; cum[t] = total; }
-    grain_next_s -= dt;
-    while (grain_next_s <= 0.0f) {
+    /* Counted in mean gaps, not seconds, so a long wait shortens at once when
+     * Density or SIZE asks for more grains. */
+    float gap = grain_len_s / grain_overlap;
+    if (gap > GRAIN_GAP_MAX_S) gap = GRAIN_GAP_MAX_S;
+    float jitter = GRAIN_JITTER;
+    if (grain_overlap < GRAIN_OVERLAP_FULL)
+        jitter += (GRAIN_JITTER_SPARSE - GRAIN_JITTER) * (GRAIN_OVERLAP_FULL - grain_overlap) *
+                  (1.0f / (GRAIN_OVERLAP_FULL - GRAIN_OVERLAP_MIN));
+    grain_next -= dt / gap;
+    while (grain_next <= 0.0f) {
         if (total > 0.0f && grain_count < GRAIN_VOICES) {
             GrainVoice v;
             const float u = grain_rand() * total;
@@ -3162,13 +3181,13 @@ static void grains_run(const float *pick, int n, float *wl, float *wr)
             while (t < n - 1 && cum[t] <= u) t++;
             v.tap = (uint8_t)t;
             v.rate = 1.0f / grain_len_s;
-            v.phase = -grain_next_s * v.rate;      /* it began this long ago */
+            v.phase = -grain_next * gap * v.rate;      /* it began this long ago */
             const float a = 0.7853982f * (1.0f + GRAIN_SPREAD * (2.0f * grain_rand() - 1.0f));
             v.l = 1.41421356f * cosf(a);
             v.r = 1.41421356f * sinf(a);
             if (v.phase < 1.0f) grain_voice[grain_count++] = v;
         }
-        grain_next_s += (1.0f + GRAIN_JITTER * (2.0f * grain_rand() - 1.0f)) * grain_len_s / grain_overlap;
+        grain_next += 1.0f + jitter * (2.0f * grain_rand() - 1.0f);
     }
     for (int t = 0; t < n; t++) wl[t] = wr[t] = 0.0f;
     for (int g = 0; g < grain_count; g++) {
@@ -3248,9 +3267,9 @@ static void recompute_eff_gains_t2(void)
      * a grain keep their own share, times grain_tail_morph, steady too; the
      * grains play the rest. grain_overlap sine windows add to
      * grain_overlap / 2 in energy (a squared sine averages a half), so each
-     * peaks at kg2. A tap's gain is the root of all the energy on it, with its
+     * peaks at kg2 (held at GRAIN_OVERLAP_FULL's below that). A tap's gain is the root of all the energy on it, with its
      * own sign: what is steady and what is grains on a tap is one signal, and
-     * the total is ec whatever the split. */
+     * the total is ec whatever the split, until the grains leave gaps. */
     if (grain_mix_morph > 0.0f) {
         float pick[MAX_T2_TAPS], wl[MAX_T2_TAPS], wr[MAX_T2_TAPS];
         grain_weights(full, count, pick);
@@ -3265,7 +3284,7 @@ static void recompute_eff_gains_t2(void)
         if (ec > 1e-6f && ef > 1e-6f) {
             const float m = grain_mix_morph;
             const float q = m * grain_tail_morph * ec / ef;    /* full[]'s energy to the quiet taps' */
-            const float kg2 = (m * ec - q * eq) / (0.5f * grain_overlap);
+            const float kg2 = (m * ec - q * eq) / (0.5f * (grain_overlap > GRAIN_OVERLAP_FULL ? grain_overlap : GRAIN_OVERLAP_FULL));
             for (int t = 0; t < count; t++) {
                 const float quiet = pick[t] == 0.0f ? q * full[t] * full[t] : 0.0f;
                 const float gl = sqrtf((1.0f - m) * pre[t] * pre[t] + quiet + kg2 * wl[t]);
