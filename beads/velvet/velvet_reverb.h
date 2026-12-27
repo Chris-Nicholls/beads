@@ -102,8 +102,8 @@ extern int16_t beads_t2_ring_r_storage[T2_RING_SAMPLES];
  * doesn't accumulate int16 quantisation noise. On Beads they sit in RAM_D2
  * (2 × 64 KiB at 24 kHz). Line length is a power of two so the read/write
  * wraps are a cheap mask; it covers PRE_DELAY_MAX plus the modulation's
- * reach (up to 230 samples) and the reverse heads' crossfade room (one
- * finishing its 25 ms crossfade falls ~1200 behind a loop). */
+ * reach (up to 230 samples) and the pitch heads' crossfade room (a reverse
+ * head at 2x, finishing its 25 ms crossfade, falls ~1900 behind a loop). */
 #define PRE_DELAY_LINE_SAMPLES  (16384UL * REVERB_RATE_MULT)
 #define PRE_DELAY_LINE_MASK     (PRE_DELAY_LINE_SAMPLES - 1)
 #define PRE_DELAY_MAX_SAMPLES   (13800 * REVERB_RATE_MULT)  /* 0.575 s */
@@ -300,18 +300,22 @@ void velvet_reverb_apply_size_macro   (float v);
  * GRAIN_LEN_MAX_S, exponentially. */
 void velvet_reverb_set_grain_size(float v);
 
-/* Pitch shift, by grains (see "Grains" in velvet_reverb.c). A shifted grain is
- * a read head of its own on the last stage, and keeps the pitch it starts
- * with; the sustain loop is never shifted, so there is no shimmer. set_pitch
- * takes semitones, -12..+12, and may move freely (a 1 V/oct input): the grains
- * that start next take it. set_pitch_mix sets the shifted grains' share of the
- * wet energy: 0 = none, 0.5 = half, 1 = all of it; at a high Density they
- * replace steady taps. set_pitch_random gives each shifted grain a pitch of
- * its own around that: up to spread semitones either way, evenly, and an
- * octave up or down with a chance of octaves (0..1); the sum is held to ±12.
- * set_octave is the DLD's switch: ±1 = an octave at the equal blend, 0 = off. */
+/* Pitch shift. While steady taps sound (Density from 1:30 up) it shifts the
+ * reverb feed, taken off the sustain engine's lines, and the whole cascade
+ * smooths it; below that each shifted grain is a read head of its own and
+ * keeps the pitch it starts with. Either way the sound is shifted once (a
+ * fixed offset, not shimmer).
+ * set_pitch takes semitones, -12..+12, and may move freely (a 1 V/oct input):
+ * the feed glides with a ~5 ms time constant, and the grains that start next
+ * take it. set_pitch_mix sets the shifted share, 0 = none, 0.5 = equal, 1 =
+ * shifted only. set_pitch_drift moves the feed's pitch alone, in semitones.
+ * set_pitch_random gives each shifted grain a pitch of its own: up to spread
+ * semitones either way, evenly, and an octave up or down with a chance of
+ * octaves (0..1). All sums are held to ±12. set_octave is the DLD's switch:
+ * ±1 = an octave at the equal blend, 0 = off. */
 void velvet_reverb_set_pitch(float semitones);
 void velvet_reverb_set_pitch_mix(float mix);
+void velvet_reverb_set_pitch_drift(float semitones);
 void velvet_reverb_set_pitch_random(float spread, float octaves);
 void velvet_reverb_set_octave(int8_t octave);
 /* Freeze: the sustain loop holds what it has, taking no new input and not
