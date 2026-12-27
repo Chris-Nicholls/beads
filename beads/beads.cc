@@ -32,7 +32,9 @@
 //                       o'clock the start of the tail thins first: it begins
 //                       as a few separate echoes and builds up to full
 //                       density, over a longer build-up the further it turns.
-//                       Below 3 o'clock the last stage plays grains instead:
+//                       Below 3 o'clock the last stage turns gradually into
+//                       grains, wholly so for the loud part of the tail by
+//                       about 1:30 and for its quiet end by noon:
 //                       short pieces of the last few seconds (SIZE sets their
 //                       length), each from a random moment and place, fewer
 //                       overlapping the further it turns (about 8 at 3
