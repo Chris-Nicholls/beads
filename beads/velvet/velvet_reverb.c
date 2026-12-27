@@ -619,7 +619,7 @@ uint32_t host_dbg_t2_gather_late  = 0;
 float reverb_density_build_target = 0.0f;   /* 0 none .. 1 longest, driven by Density */
 /* The fewest taps Density keeps: one in every stage, so at the bottom of the
  * knob the cascade is a single path and each of the loop's echoes comes out
- * once (LOOP_SCATTER_MAX keeps those echoes from falling into a rhythm). */
+ * once, or none do (LOOP_CLEAN_U). */
 #define DENSITY_T0_MIN  1.0f
 #define DENSITY_T1_MIN  1.0f
 #define DENSITY_T2_MIN  1.0f
@@ -689,6 +689,8 @@ typedef struct {
 #define SIZE_LEVEL_DB_PER_DB  0.28f
 #define TIME_GAIN_ALPHA       0.01f    /* per block: ~65 ms */
 static float time_gain_target = 1.0f, time_gain = 1.0f;
+/* The gain with no loop heard (LOOP_CLEAN_U): what it is over Size's bottom half. */
+static float time_gain_clean = 1.0f;
 #ifndef LOOP_T60_REF_S
 #define LOOP_T60_REF_S      0.27f    /* see LOOP_BLUR */
 #endif
@@ -738,6 +740,7 @@ static volatile uint8_t macros_dirty = 1;   /* force initial recompute */
 void velvet_reverb_recompute_macros(void)
 {
     float tone_t = 1.0f;       /* TONE on the one-way law */
+    time_gain_clean = powf(SIZE_LOOP_T60_MAX / (0.75f * T2_SPAN_MAX_S), 0.5f * SIZE_LEVEL_DB_PER_DB);
     for (int m = 0; m < NUM_MACROS; m++) {
         float u = reverb_macros[m].value;
         if (u < 0.0f) u = 0.0f; if (u > 1.0f) u = 1.0f;
@@ -871,26 +874,9 @@ static float loop_thin_target = 0.0f, loop_thin_morph = 0.0f;   /* 0 = both line
  * itself and less of the other, so a sparse tail's echoes stay distinct
  * instead of multiplying into every sum of the two lengths. */
 static float loop_blur_target = 1.0f, loop_blur_morph = 1.0f;
-/* With few taps the loop's echoes are what is heard, and a loop that repeats
- * at one length is heard as a rhythm (every 299 ms at the bottom of the knob,
- * where only line B is left). So over the bottom DENSITY_SCATTER_U of the
- * knob the cascade does not take each line where it is written but reads it
- * further back, by an amount drawn at random up to LOOP_SCATTER_MAX of the
- * line's length (all of it at the bottom, falling in a straight line to none
- * at DENSITY_SCATTER_U), and drawn again after a random 0.5-1.5 passes. Each
- * echo then comes out at its own offset, so the gaps between them run from
- * almost nothing to nearly two lengths and never settle into a beat; above
- * DENSITY_SCATTER_U the taps are dense enough to cover the loop's rhythm.
- * The loop itself goes round unchanged, so nothing in it is lost or doubled:
- * a jump of the read point can skip or repeat an echo in the cascade's feed,
- * but the next pass brings it round again. A new point is reached by an
- * equal-power crossfade over SCATTER_XFADE (what the two points hold is
- * unrelated), and the points hold while the loop is frozen or reversed.
- * Over the same stretch the lines also lengthen, by up to LOOP_STRETCH_MAX at
- * the bottom, so the echoes thin out further: line B goes round every 479 ms
- * there (2.1 echoes a second a side rather than 3.3). */
-#define DENSITY_SCATTER_U  0.5f
-#define LOOP_SCATTER_MAX   1.0f
+/* Over the bottom DENSITY_SPARSE_U of the knob the loops' lines lengthen, by
+ * up to LOOP_STRETCH_MAX at the bottom, so their echoes thin out. */
+#define DENSITY_SPARSE_U   0.5f
 #define LOOP_STRETCH_MAX   0.6f
 /* With few taps each side's echoes come at their own times (T2's taps wander
  * on each side on its own), so at full width every echo sits hard on one
@@ -900,6 +886,14 @@ static float loop_blur_target = 1.0f, loop_blur_morph = 1.0f;
  * Narrowing two uncorrelated sides loses level, so it is made back up
  * (do_finalize). */
 #define DENSITY_WIDTH_MIN 0.3f
+/* A grain on its own should play the input back as it was, so from GRAIN_BARE_U
+ * (noon) to LOOP_CLEAN_U (10 o'clock) the loop's repeats fade out of what the
+ * grains read, leaving the input alone. The loop goes on running, so turning
+ * back up brings its tail back, and freeze and reverse are heard from it at
+ * any Density. TIME, with no repeats to set, there sets how far back a grain
+ * may start: from now, all the way down, to all the tape holds. */
+#define LOOP_CLEAN_U      0.12f
+static float loop_clean_target = 0.0f, loop_clean_morph = 0.0f;   /* 0 = the loop as it is, 1 = the input alone */
 static float width_target = 1.0f, width_morph = 1.0f;   /* x REVERB_STEREO_WIDTH */
 /* ---- Heads: steady reverb, grains and pitch shift ----
  * All the cascade hears is read by heads. The feed (do_predelay) goes onto a
@@ -926,7 +920,8 @@ static float width_target = 1.0f, width_morph = 1.0f;   /* x REVERB_STEREO_WIDTH
  *     2, so the wet gets quieter on average as they get rarer, not each grain
  *     louder, and their timing gets looser (GRAIN_JITTER_SPARSE), or the lone
  *     grains would tick. The mean gap stops at GRAIN_GAP_MAX_S.
- *   - A grain's place is drawn from T2's own taps within GRAIN_RANGE_DB of the
+ *   - A grain's place is drawn evenly over TIME's reach below LOOP_CLEAN_U, and
+ *     by GRAIN_BARE_U from T2's own taps within GRAIN_RANGE_DB of the
  *     loudest, weighted by energy, as far as the tape reaches: the recent past
  *     mostly. It starts further back if its speed needs the room, and one that
  *     needs more than the tape holds jumps as a steady head does.
@@ -996,7 +991,6 @@ static int grain_pick_n;
 static float grain_next;              /* until the next grain starts, in mean gaps */
 static uint32_t grain_seed = 0x2545F491u;
 
-static float loop_scatter = 0.0f;                 /* 0..LOOP_SCATTER_MAX */
 static float loop_stretch = 1.0f;                 /* 1..1 + LOOP_STRETCH_MAX */
 
 /* This block's input, int16 scale, as the sustain loop and the cascade take
@@ -1019,9 +1013,8 @@ void velvet_reverb_apply_density_macro(float v)
     loop_thin_target = x * x * (3.0f - 2.0f * x);
     x = (v - DENSITY_THIN_U) * (1.0f / (GRAIN_U - DENSITY_THIN_U));
     loop_blur_target = x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
-    x = 1.0f - v * (1.0f / DENSITY_SCATTER_U);
+    x = 1.0f - v * (1.0f / DENSITY_SPARSE_U);
     if (x < 0.0f) x = 0.0f;
-    loop_scatter = LOOP_SCATTER_MAX * x;
     loop_stretch = 1.0f + LOOP_STRETCH_MAX * x;
     width_target = 1.0f - (1.0f - DENSITY_WIDTH_MIN) * x;
     /* Grains below GRAIN_U, taking over from the steady heads across its top
@@ -1032,6 +1025,9 @@ void velvet_reverb_apply_density_macro(float v)
     x = (GRAIN_FOLD_U - v) * (1.0f / (GRAIN_FOLD_U - GRAIN_BARE_U));
     x = x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
     t2_fold_target = x * x * (3.0f - 2.0f * x);
+    x = (GRAIN_BARE_U - v) * (1.0f / (GRAIN_BARE_U - LOOP_CLEAN_U));
+    x = x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
+    loop_clean_target = x * x * (3.0f - 2.0f * x);
     const float r = v < GRAIN_SPARSE_U ? GRAIN_SPARSE_U / GRAIN_U : v < GRAIN_U ? v * (1.0f / GRAIN_U) : 1.0f;
     float ov = GRAIN_OVERLAP_FULL * powf(GRAIN_OVERLAP_MAX / GRAIN_OVERLAP_FULL, r);
     if (v < GRAIN_SPARSE_U) ov = GRAIN_OVERLAP_MIN * powf(ov / GRAIN_OVERLAP_MIN, v * (1.0f / GRAIN_SPARSE_U));
@@ -1174,28 +1170,6 @@ static PdLen pre_len_a, pre_len_b, pre_len_a_r, pre_len_b_r;
 /* The stretch the lines run at (LOOP_STRETCH_MAX), held while frozen or
  * reversed so a held loop keeps its length. */
 static float loop_stretch_run = 1.0f;
-/* Where the cascade reads each line (LOOP_SCATTER_MAX): samples behind the
- * write, 0 being the node as it is written; the point it is leaving while a
- * crossfade runs; the crossfade's samples left; the samples until the next
- * draw; and, for a block that crossfades, the two points' gains at its start
- * and end. A line's two sides share theirs. */
-typedef struct {
-    int32_t at, from, fade, left;
-    int xf;
-    float in0, in1, out0, out1;
-} PdScatter;
-static PdScatter pd_scat;
-static uint32_t pd_scat_seed = 0x6C8E9CF5u;
-#define SCATTER_XFADE  PD_LEN_XFADE
-/* The nearest read point behind the write: the previous block, whose
- * write-back has finished. */
-#define SCATTER_MIN    (2 * REVERB_BLOCK)
-/* The lines' gain when read behind the write. Read where it is written a
- * line's node holds the input in step with the feed's dry share, and the two
- * add as amplitudes; read further back they add as powers, and a melody came
- * out 0.5-3 dB quieter (1.2 dB on average over TIME and the scattered part of
- * Density). */
-#define SCATTER_GAIN   1.148f    /* +1.2 dB */
 static float duck_env = 0.0f;
 static float fb_morph = -1.0f;     /* the loop feedback, gliding (see do_predelay); < 0 = unset */
 static Biquad pre_low_shelf_a CCM_ATTR, pre_high_shelf_a CCM_ATTR;
@@ -2568,12 +2542,12 @@ void velvet_reverb_init(void)
     pre_len_a.time = predelay_a_morph;
     pre_len_b.time = predelay_b_morph;
     pre_len_a_r = pre_len_a; pre_len_b_r = pre_len_b;
-    memset(&pd_scat, 0, sizeof pd_scat);
     loop_stretch_run = loop_stretch;
     width_morph = width_target;
     grain_mix_morph = grain_mix_target;
     t2_fold_morph = t2_fold_target;
-    time_gain = time_gain_target;
+    loop_clean_morph = loop_clean_target;
+    time_gain = time_gain_target + loop_clean_morph * (time_gain_clean - time_gain_target);
     pitch_share_morph = pitch_share_goal();
     feed_heads_init();
     grain_pick_n = 0;
@@ -3245,6 +3219,12 @@ static void recompute_eff_gains_t2(void)
         const float c = t2_fold_morph;
         float el = 0.0f, er = 0.0f;
         for (int t = 0; t < count; t++) { el += pre[t] * pre[t]; er += preR[t] * preR[t]; }
+        /* With only the input to play (LOOP_CLEAN_U) there is no long decay,
+         * so the energy one adds above refEnergy goes too. */
+        if (refEnergy > 1e-6f && energy > refEnergy) {
+            const float k = powf(energy / refEnergy, -(1.0f - T2_LONG_FADE_COMP) * loop_clean_morph);
+            el *= k; er *= k;
+        }
         for (int t = 0; t < count; t++) {
             const float gl = sqrtf((1.0f - c) * pre[t] * pre[t] + (t == 0 ? GRAIN_FOLD_GAIN * c * el : 0.0f));
             const float gr = sqrtf((1.0f - c) * preR[t] * preR[t] + (t == 0 ? GRAIN_FOLD_GAIN * c * er : 0.0f));
@@ -3318,6 +3298,8 @@ static void update_morph_state(void)
     wander_blocks++;
     loop_thin_morph += ALPHA_WINDOW_MORPH * (loop_thin_target - loop_thin_morph);
     if (fabsf(loop_thin_target - loop_thin_morph) < 1e-5f) loop_thin_morph = loop_thin_target;
+    loop_clean_morph += ALPHA_WINDOW_MORPH * (loop_clean_target - loop_clean_morph);
+    if (fabsf(loop_clean_target - loop_clean_morph) < 1e-5f) loop_clean_morph = loop_clean_target;
     loop_blur_morph += ALPHA_WINDOW_MORPH * (loop_blur_target - loop_blur_morph);
     if (fabsf(loop_blur_target - loop_blur_morph) < 1e-5f) loop_blur_morph = loop_blur_target;
     density_wandering = wander_amount(t2_count_morph, t2TapCount) > 0.0f;
@@ -3428,7 +3410,8 @@ static void background_eff_gains_update(void)
     const int comps_moving = fabsf(t0_comp_goal - t0_tap_comp_morph) > COMP_SETTLED ||
                              fabsf(t1_comp_goal - t1_tap_comp_morph) > COMP_SETTLED ||
                              fabsf(t2_comp_goal - t2_tap_comp_morph) > COMP_SETTLED;
-    if (changed || density_wandering || comps_moving || t2_fold_morph != t2_fold_target)
+    if (changed || density_wandering || comps_moving ||
+        t2_fold_morph != t2_fold_target || loop_clean_morph != loop_clean_target)
         effgains_settle_counter = EFFGAINS_SETTLE_BLOCKS;
 
     /* Slow periodic refresh — catches morph-state drift during long stationary
@@ -3796,8 +3779,8 @@ void velvet_reverb_set_freeze(int on)
  * often (see "Reverse heads" below), and the feed crossfades from the
  * lines' forward reads to them over FREEZE_FADE_SAMPLES. The loop itself keeps
  * recirculating forwards, so its tail is unchanged and release goes straight
- * back to it. Shifted grains (GrainHead) read what the cascade makes of the
- * reversed feed, forwards, so they come out backwards and shifted. Like freeze, reverse takes the feed at least
+ * back to it. The feed's heads read the
+ * reversed feed forwards, so shifted sound and grains come out backwards. Like freeze, reverse takes the feed at least
  * FREEZE_MIX_MIN from the lines. */
 static volatile uint8_t reverse_request = 0;
 static float reverse_amt = 0.0f;
@@ -4049,8 +4032,6 @@ typedef struct {
     float xd;              /* delay of the head being faded out */
     int32_t xleft;         /* crossfade samples left (0 = none) */
     uint32_t base, xbase;  /* line index (unmasked) of lb[0] / xlb[0] */
-    float pend;            /* the read point's moves not yet followed (LOOP_SCATTER_MAX) */
-    uint8_t ep;            /* this crossfade is between unrelated audio: equal-power */
     PdFetch f, xf;         /* the copies into lb / xlb, in flight from block start */
     float lb[REV_SPAN];    /* this block's stretch of line for each head */
     float xlb[REV_SPAN];
@@ -4060,7 +4041,6 @@ static RevHead rev_head_a __attribute__((aligned(4))), rev_head_b __attribute__(
 static RevHead rev_head_a_r, rev_head_b_r;
 static uint8_t rev_active = 0;               /* reverse heads running */
 static float rev_ramp[REV_RAMP_BINS + 1];    /* sin^2 from 0 to 1 */
-static float rev_ramp_ep[REV_RAMP_BINS + 1]; /* sin from 0 to 1 */
 
 void velvet_reverb_set_pitch(float semitones)
 {
@@ -4097,7 +4077,6 @@ static void rev_init(void)
     for (int i = 0; i <= REV_RAMP_BINS; i++) {
         float x = sinf(0.5f * PI_F * (float)i / (float)REV_RAMP_BINS);
         rev_ramp[i] = x * x;
-        rev_ramp_ep[i] = x;
     }
     RevHead * const h[4] = { &rev_head_a, &rev_head_b, &rev_head_a_r, &rev_head_b_r };
     for (int i = 0; i < 4; i++) {
@@ -4107,13 +4086,11 @@ static void rev_init(void)
     rev_active = 0; reverse_amt = 0.0f;
 }
 
-/* Start a head where its sweep begins, as close to the write head as allowed;
- * then over to the lines' read point (pd_scat) at its first block. */
+/* Start a head where its sweep begins, as close to the write head as allowed. */
 static void rev_head_start(RevHead *h)
 {
     h->d = REV_MIN_DELAY;
     h->xleft = 0;
-    h->pend = (float)pd_scat.at;
 }
 
 /* Start copying the stretch of line a head at delay d0 will read, backwards,
@@ -4137,27 +4114,6 @@ static void rev_head_begin_block(RevHead *h, const float *line, uint32_t w0, flo
             h->xd = h->d;
             h->xleft = REV_XFADE;
             h->d -= loop;
-            h->ep = 0;
-        } else if (h->pend != 0.0f) {
-            /* A new sweep where the lines' read point has moved to
-             * (LOOP_SCATTER_MAX), taken a loop either way as needed (the same
-             * audio, a pass older or newer) to a place with room for this
-             * crossfade and the next sweep's. The old sweep and the new one
-             * read different audio, hence equal power. A loop too short for
-             * that room stays put. */
-            const float lo = REV_MIN_DELAY + (float)REVERB_BLOCK + (float)REV_XFADE;
-            const float hi = loop + REV_MIN_DELAY - (float)REVERB_BLOCK - 2.0f * (float)REV_XFADE;
-            if (hi > lo) {
-                float d = h->d + h->pend;
-                while (d > hi) d -= loop;
-                while (d < lo) d += loop;
-                if (d > hi) d = hi;
-                h->xd = h->d;
-                h->xleft = REV_XFADE;
-                h->d = d;
-                h->ep = 1;
-            }
-            h->pend = 0.0f;
         }
     }
     rev_fetch(&h->f, h->lb, &h->base, line, w0, h->d, REVERB_BLOCK);
@@ -4189,19 +4145,14 @@ static void rev_head_run(RevHead *h, uint32_t w0, float *out)
     const uint32_t base = h->base, xbase = h->xbase;
     float d = h->d, xd = h->xd;
     int32_t xleft = h->xleft;
-    const int ep = h->ep;
 
     for (int n = 0; n < REVERB_BLOCK; n++) {
         float y = rev_lb_read(lb, (float)(int32_t)(w0 + (uint32_t)n - base) - d);
         if (xleft > 0) {
             float yo = rev_lb_read(xlb, (float)(int32_t)(w0 + (uint32_t)n - xbase) - xd);
             const int32_t k = ((REV_XFADE - xleft) * REV_RAMP_BINS) / REV_XFADE;
-            if (ep) {
-                y = rev_ramp_ep[REV_RAMP_BINS - k] * yo + rev_ramp_ep[k] * y;
-            } else {
-                const float w = rev_ramp[k];
-                y = yo + w * (y - yo);
-            }
+            const float w = rev_ramp[k];
+            y = yo + w * (y - yo);
             xd += 2.0f;
             xleft--;
         }
@@ -4238,7 +4189,7 @@ static void do_input_take(void)
 /* One channel's cascade feed for the block, from its input, its two line
  * nodes and its reverse heads. The block-wide weights are shared. */
 typedef struct {
-    float mix, wA, wB, dryK;
+    float mix, wA, wB, dryK, clean;
     int rev_run;
 } PdMix;
 
@@ -4258,63 +4209,13 @@ static void pd_mix(const PdMix *pm, const float *pdpx, const float *idout,
         float lines = wA * na[n] + wB * nb[n];
         if (pm->rev_run) lines += rv * (wA * ra[n] + wB * rb[n] - lines);
         float feed = px + m * (lines - px);
+        /* The input alone (LOOP_CLEAN_U), at its level in the full feed: held
+         * to noon's, where both lines carry it. */
+        feed += pm->clean * (1.0f - hold) * ((1.0f + mix) * px - feed);
         feed += fz * pm->dryK * (idout[n] * to_unit);   /* frozen: input straight to the taps */
 
         out[n] = feed;
     }
-}
-
-/* A line's read point for this block (see LOOP_SCATTER_MAX): a new one is
- * drawn when the last is due and no crossfade is running, unless the loop is
- * held. len is the line's length in samples. */
-static void pd_scatter_step(PdScatter *sc, float len, int held)
-{
-    sc->left -= REVERB_BLOCK;
-    if (sc->fade == 0 && sc->left <= 0 && !held) {
-        uint32_t x = pd_scat_seed;
-        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-        const float r_at = (float)(x >> 8) * (1.0f / 16777216.0f);
-        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
-        const float r_left = (float)(x >> 8) * (1.0f / 16777216.0f);
-        pd_scat_seed = x;
-        const int32_t at = loop_scatter > 0.0f ? SCATTER_MIN + (int32_t)(r_at * loop_scatter * len) : 0;
-        sc->left = (int32_t)((0.5f + r_left) * len);
-        if (at != sc->at) { sc->from = sc->at; sc->at = at; sc->fade = SCATTER_XFADE; }
-    }
-    sc->xf = sc->fade > 0;
-    if (sc->xf) {
-        const float k = 0.5f * PI_F / (float)SCATTER_XFADE;
-        const float t0 = (float)(SCATTER_XFADE - sc->fade);
-        const float t1 = t0 + (float)REVERB_BLOCK;
-        sc->in0 = sinf(k * t0); sc->out0 = cosf(k * t0);
-        sc->in1 = sinf(k * t1); sc->out1 = cosf(k * t1);
-        sc->fade -= REVERB_BLOCK;
-    }
-}
-
-/* One side of a line as the cascade takes it this block: the node itself
- * when read where it is written, else the line read further back, at
- * SCATTER_GAIN (into out). */
-static const float *pd_scatter_read(const PdScatter *sc, const float *line, const float *node,
-                                    uint32_t widx, float *out)
-{
-    if (!sc->xf) {
-        if (sc->at == 0) return node;
-        const uint32_t s = widx - (uint32_t)sc->at;
-        for (int n = 0; n < REVERB_BLOCK; n++) out[n] = SCATTER_GAIN * line[(s + (uint32_t)n) & PRE_DELAY_LINE_MASK];
-        return out;
-    }
-    const uint32_t sa = widx - (uint32_t)sc->at, sf = widx - (uint32_t)sc->from;
-    const float inv = 1.0f / (float)REVERB_BLOCK;
-    for (int n = 0; n < REVERB_BLOCK; n++) {
-        const float t = (float)n * inv;
-        const float gi = sc->in0 + t * (sc->in1 - sc->in0);
-        const float go = sc->out0 + t * (sc->out1 - sc->out0);
-        const float a = sc->at ? SCATTER_GAIN * line[(sa + (uint32_t)n) & PRE_DELAY_LINE_MASK] : node[n];
-        const float f = sc->from ? SCATTER_GAIN * line[(sf + (uint32_t)n) & PRE_DELAY_LINE_MASK] : node[n];
-        out[n] = gi * a + go * f;
-    }
-    return out;
 }
 
 /* ==== Pre-delay sustain engine ====
@@ -4475,8 +4376,6 @@ static void do_predelay(void)
     }
     const int rev_run = rev_active;
     PdMix pm;
-    /* The lines' read point for this block (LOOP_SCATTER_MAX). */
-    pd_scatter_step(&pd_scat, timeB, held);
     if (rev_run) {
         rev_head_begin_block(&rev_head_a, predelay_a, w0, loopA);
         rev_head_begin_block(&rev_head_b, predelay_b, w0, loopB);
@@ -4558,16 +4457,11 @@ static void do_predelay(void)
      * both line nodes by mix: this is its total. Frozen, it is fed at that. */
     pm.dryK = 1.0f - mix + mix * (pm.wA + pm.wB);
     pm.rev_run = rev_run;
+    pm.clean = loop_clean_morph;
     loop_drift_step();
-    /* The lines as the cascade takes them, from their read point. */
-    float sc_a[REVERB_BLOCK], sc_b[REVERB_BLOCK], sc_a_r[REVERB_BLOCK], sc_b_r[REVERB_BLOCK];
-    const float *fd_a  = pd_scatter_read(&pd_scat, predelay_a,   pd_node_a,   widx, sc_a);
-    const float *fd_b  = pd_scatter_read(&pd_scat, predelay_b,   pd_node_b,   widx, sc_b);
-    const float *fd_ar = pd_scatter_read(&pd_scat, predelay_a_r, pd_node_a_r, widx, sc_a_r);
-    const float *fd_br = pd_scatter_read(&pd_scat, predelay_b_r, pd_node_b_r, widx, sc_b_r);
-    pd_mix(&pm, pd_px, in_blk, fd_a, fd_b, rev_out_a, rev_out_b,
+    pd_mix(&pm, pd_px, in_blk, pd_node_a, pd_node_b, rev_out_a, rev_out_b,
            LOOP_DRIFT * (loop_lfo[1] - loop_lfo[0]), predelay_out);
-    pd_mix(&pm, pd_px_r, in_blk_r, fd_ar, fd_br, rev_out_a_r, rev_out_b_r,
+    pd_mix(&pm, pd_px_r, in_blk_r, pd_node_a_r, pd_node_b_r, rev_out_a_r, rev_out_b_r,
            LOOP_DRIFT * (loop_lfo[3] - loop_lfo[2]), predelay_out_r);
     predelay_wh += REVERB_BLOCK;
     if (predelay_wh >= REVERB_IDX_WRAP) predelay_wh -= REVERB_IDX_WRAP;
@@ -4777,8 +4671,11 @@ static void feed_grain_start(float behind_s, float shifted, float scatter)
         int t = 0;
         while (t < n - 1 && u >= grain_pick[t]) u -= grain_pick[t++];
         const float gap = t + 1 < grain_pick_n ? (float)effOffT2L[t + 1] - (float)effOffT2L[t] : 0.0f;
-        d += scatter * ((float)effOffT2L[t] + grain_rand() * gap);
+        d += scatter * (1.0f - loop_clean_morph) * ((float)effOffT2L[t] + grain_rand() * gap);
     }
+    float reach = reverb_macros[MACRO_SIZE].value;     /* TIME's, see LOOP_CLEAN_U */
+    reach = reach < 0.0f ? 0.0f : reach > 1.0f ? 1.0f : reach;
+    d += loop_clean_morph * reach * (float)FEED_REACH * grain_rand();
     /* Room for its travel, as far as there is any. */
     const float travel = (h->speed - 1.0f) * len, near = (float)(FEED_NEAR + 4), far = (float)FEED_REACH;
     if (d < near + travel) d = near + travel;
@@ -5120,7 +5017,10 @@ REVERB_CONV_FN static void t0_mod_pass2(const int16_t *ring, int32_t *acc, int n
 
 static void do_t0_phase(void)
 {
-    const float share = mod_depth_share(mod_amount_morph);
+    /* The minimum share keeps a dense tail from ringing. On a lone grain it is
+     * only a pitch wobble, so there the amount alone counts (LOOP_CLEAN_U). */
+    float share = mod_depth_share(mod_amount_morph);
+    share += loop_clean_morph * ((share < mod_amount_morph ? share : mod_amount_morph) - share);
     const float depth = share * share * T0_TAP_MOD_MAX_SAMPLES;
     if (t0_ramp_left > 0)
         for (int i = 0; i < REVERB_BLOCK; i++) accT0_p[i] = accT0_r_p[i] = 0;
@@ -5472,7 +5372,7 @@ static void do_finalize(void)
     /* Size's level (time_gain), after the wet effects so it leaves their
      * drive alone, glided across the block. */
     const float tg0 = time_gain;
-    time_gain += TIME_GAIN_ALPHA * (time_gain_target - time_gain);
+    time_gain += TIME_GAIN_ALPHA * (time_gain_target + loop_clean_morph * (time_gain_clean - time_gain_target) - time_gain);
     const float tgStep = (time_gain - tg0) * (1.0f / (float)(REVERB_BLOCK * REVERB_DECIM));
     float tg = tg0 * (32768.0f * REVERB_OUT_GAIN);
     const float tgInc = tgStep * (32768.0f * REVERB_OUT_GAIN);

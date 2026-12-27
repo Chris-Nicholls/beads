@@ -12,7 +12,10 @@
 //                       loop's feedback rises (its repeats kept under the
 //                       taps), to full sustain at the top. The wet level
 //                       rises as TIME comes down (up to 3.2 dB) so played
-//                       material keeps its level
+//                       material keeps its level. With DENSITY at 10
+//                       o'clock or below there are no repeats to set, and it
+//                       sets how far back a grain may start instead: from now
+//                       to 0.63 s ago
 //   SIZE knob           Grain length, 25 ms to 3 s, for the grains DENSITY
 //                       plays below 3 o'clock
 //   Each knob's attenuverter and CV input go with it: TIME's set the space
@@ -48,10 +51,9 @@
 //                       gaps, to one every ten grain lengths, 6 s at most,
 //                       at the bottom), while the early stages
 //                       thin to one tap so each grain is crisp. The sustain
-//                       loop's lines lengthen and the reverb reads them at a
-//                       random point that moves every pass or so, so their
-//                       echoes come at uneven times
-//                       rather than a beat; its
+//                       loop's repeats fade out of what the grains read from
+//                       noon to 10 o'clock, so a lone grain replays the input
+//                       cleanly; freeze and reverse still play the loop. The loop's
 //                       two lines stop blurring into each other (none by 10
 //                       o'clock) and the stereo width narrows. The knob's
 //                       law is in
