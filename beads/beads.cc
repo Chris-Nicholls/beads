@@ -38,7 +38,7 @@
 //   knob's pitch: each grain draws one as it starts, and the steady reverb
 //   every second or so. Octaves either way come in first, from a third of the
 //   way round also a fifth up, and from two thirds a fourth down (those that
-//   would pass 12 semitones sit out). Counter-clockwise it is a tape machine's
+//   would pass -12 or +24 semitones sit out). Counter-clockwise it is a tape machine's
 //   wow and flutter, bending grains and steady reverb together as they play,
 //   up to about a semitone. PITCH's, like the knob and its CV, moves only what
 //   REVERB shifts.
@@ -74,7 +74,7 @@
 //   PITCH knob          Pitch shift, on Beads' own detented interval law (0, 1,
 //                       3, 4, 7, 12 semitones either way), + the PITCH CV
 //                       input, 1 V/oct with its attenuverter fully clockwise,
-//                       together held to ±12. It shifts the reverb's feed,
+//                       together held to -12..+24. It shifts the reverb's feed,
 //                       so the dense reverb is as smooth shifted as plain;
 //                       each grain keeps the pitch it starts with
 //   REVERB knob         Level of the shifted sound: 0 none, noon an equal
@@ -402,8 +402,8 @@ void Process(
 
   // PITCH pot is already in semitones (LAW_DETUNE) and the CV reads in
   // semitones, so the attenuverter fully clockwise is 1 V/oct. The random
-  // voltage spans the reverb's ±12 (Beads' own spans its ±24); the reverb
-  // clamps the sum to ±12.
+  // voltage spans ±12 (Beads' own spans ±24); the reverb clamps the sum to
+  // -12..+24.
   p.base = cv_reader.pot(POTS_ADC_CHANNEL_PITCH);
   p.attenuverter = cv_reader.pot(POTS_ADC_CHANNEL_PITCH_AMOUNT);
   p.has_cv = !nd.normalized(NORMALIZATION_DETECTOR_CHANNEL_PITCH_CV);

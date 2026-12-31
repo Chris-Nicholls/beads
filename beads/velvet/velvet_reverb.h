@@ -318,7 +318,7 @@ void velvet_reverb_set_grain_random(float amount);
  * dense reverb is shifted as smoothly as the plain one sounds, and each grain
  * (Density below 3 o'clock) keeps the pitch it starts with. The sound is
  * shifted once (a fixed offset, not shimmer).
- * set_pitch takes semitones, -12..+12, and may move freely (a 1 V/oct input):
+ * set_pitch takes semitones, -12..+24, and may move freely (a 1 V/oct input):
  * the steady reverb glides with a ~5 ms time constant, and the grains that
  * start next take it. set_pitch_mix sets the shifted share, 0 = none, 0.5 =
  * equal, 1 = shifted only. set_pitch_random is a random voltage on the pitch:

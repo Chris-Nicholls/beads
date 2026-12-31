@@ -1134,9 +1134,10 @@ static float hpf_hz_morph   = 170.0f;
 static float fb_hs_hz_morph = 2000.0f;
 
 /* Pitch shift (see "Heads"), set by velvet_reverb_set_pitch (semitones,
- * clamped to ±12), velvet_reverb_set_pitch_mix (0 = none, 1 = only shifted
+ * clamped to PITCH_SEMIS_MIN..MAX), velvet_reverb_set_pitch_mix (0 = none, 1 = only shifted
  * sound) and velvet_reverb_set_pitch_random. */
-#define PITCH_SEMIS_MAX  12.0f
+#define PITCH_SEMIS_MIN  -12.0f
+#define PITCH_SEMIS_MAX  24.0f      /* 4x: see feed_read for what that takes */
 static volatile float pitch_semis_target  = 0.0f;
 static volatile float pitch_mix_target    = 0.0f;
 static volatile float pitch_random = 0.0f;           /* 0..1, see random_interval; below 0 tape_step's depth */
@@ -4069,7 +4070,7 @@ void velvet_reverb_set_pitch(float semitones)
 {
     PROF_PANEL_IGNORED();
     if (semitones > PITCH_SEMIS_MAX) semitones = PITCH_SEMIS_MAX;
-    if (semitones < -PITCH_SEMIS_MAX) semitones = -PITCH_SEMIS_MAX;
+    if (semitones < PITCH_SEMIS_MIN) semitones = PITCH_SEMIS_MIN;
     pitch_semis_target = semitones;
 }
 
@@ -4584,16 +4585,20 @@ static int32_t feed_seek(int32_t d, int32_t lo, float *corr)
 static void feed_head_place(FeedHead *h, int32_t reach)
 {
     const float slip = 1.0f - h->speed;
-    if (h->xleft > 0 || slip == 0.0f) return;
+    /* Left far back by a pitch well above this one: comes near again. */
+    const int late = slip > -1.0f && h->di > reach + FEED_SEEK;
+    if (h->xleft > 0 || (slip == 0.0f && !late)) return;
     const float hurry = (slip < 0.0f ? -slip : slip) * (float)(FEED_XFADE + FEED_WAIT * REVERB_BLOCK);
     const float room = (slip < 0.0f ? (float)(h->di - FEED_NEAR) : (float)(reach - h->di)) + 1.0f;
-    if (room > hurry || feed_sought) return;
+    if ((room > hurry && !late) || feed_sought) return;
     if (h->dphase > 0.0f && (1.0f - h->phase) / h->dphase * (float)REVERB_BLOCK * fabsf(slip) <= room) return;
+    /* Above 2x it runs through the tape faster, so it jumps further back. */
+    const int32_t leap = slip < -2.0f ? 2 * FEED_JUMP : slip < -1.0f ? (int32_t)(-slip * (float)FEED_JUMP) : FEED_JUMP;
     feed_sought = 1;
     /* A match cannot look past the write point: closer than that, one a little
      * further back stands in, shifted by the same at both ends. */
     const int32_t back = h->di < FEED_SEEK_ROOM ? FEED_SEEK_ROOM - h->di : 0;
-    int32_t lo = slip < 0.0f ? h->di + FEED_JUMP - FEED_SEEK / 2 : FEED_NEAR + FEED_SEEK_ROOM;
+    int32_t lo = slip < 0.0f ? (late ? 0 : h->di) + leap - FEED_SEEK / 2 : FEED_NEAR + FEED_SEEK_ROOM;
     /* Only the transport moves it: it needs room for that, not a long run. */
     if (tape_depth > 0.0f && slip < 0.0f && slip > -0.1f) lo = FEED_NEAR + FEED_SEEK_ROOM;
     if (lo > FEED_REACH - FEED_SEEK) lo = FEED_REACH - FEED_SEEK;
@@ -4603,17 +4608,43 @@ static void feed_head_place(FeedHead *h, int32_t reach)
 
 /* n samples from delay di + df on, at the given speed, both sides, by cubic
  * (Hermite) interpolation. Reading faster than 1x decimates, so the stretch is
- * first smoothed by up to (1 2 1)/4: none at 1x, all of it at 2x. */
+ * first smoothed by up to (1 2 1)/4: none at 1x, all of it at 2x. Faster than
+ * FEED_HALF_AT, it is first halved in rate by a half-band low-pass (0.1 dB down
+ * at 4 kHz, 40 dB at 8 kHz), always onto the tape's even samples, and read from
+ * that at half the speed: up to 4x, and a little over. FEED_HALF_AT is above
+ * where wow and flutter takes an octave up, so that does not switch it. */
+#define FEED_HALF_AT  2.2f
+#define FEED_HALF_N   7            /* samples it takes either side */
 REVERB_CONV_FN static void feed_read(int32_t di, float df, float speed, float *out_l, float *out_r)
 {
-    const float sm = speed > 1.0f ? 0.25f * (speed - 1.0f) : 0.0f, x0 = 1.0f - df;
+    const int half = speed > FEED_HALF_AT;
+    float x0 = 1.0f - df;
+    if (half) {
+        x0 = 0.5f * (x0 + (float)((feed_wr - (uint32_t)di - 1u) & 1u));
+        speed *= 0.5f;
+    }
+    const float sm = speed > 1.0f ? 0.25f * (speed - 1.0f) : 0.0f;
     const int span = (int)(x0 + speed * (float)(REVERB_BLOCK - 1)) + 4;     /* samples the reads need */
     const uint32_t at = feed_wr - (uint32_t)di - 2u;
     for (int c = 0; c < 2; c++) {
         const int16_t *tape = c ? feed_r : feed_l;
         float *out = c ? out_r : out_l;
         float b[2 * REVERB_BLOCK + 8];
-        if (sm > 0.0f) {
+        if (half) {
+            /* h[i] is the halved tape a place before b[i], which has b[1] on
+             * the even sample at or before the read's. */
+            static const float hb[4] = { 0.309312f, -0.079788f, 0.027225f, -0.006749f };
+            float t[4 * REVERB_BLOCK + 2 * FEED_HALF_N + 24], h[2 * REVERB_BLOCK + 10];
+            const uint32_t from = ((at + 1u) & ~1u) - 4u - FEED_HALF_N;
+            const int nh = span + 2, nt = 2 * nh - 1 + 2 * FEED_HALF_N;
+            for (int i = 0; i < nt; i++) t[i] = (float)tape[(from + (uint32_t)i) & FEED_TAPE_MASK];
+            for (int i = 0; i < nh; i++) {
+                const float *m = &t[2 * i + FEED_HALF_N];
+                h[i] = 0.5f * m[0] + hb[0] * (m[1] + m[-1]) + hb[1] * (m[3] + m[-3]) +
+                       hb[2] * (m[5] + m[-5]) + hb[3] * (m[7] + m[-7]);
+            }
+            for (int i = 0; i < span; i++) b[i] = h[i + 1] + sm * (h[i] - 2.0f * h[i + 1] + h[i + 2]);
+        } else if (sm > 0.0f) {
             float p0 = (float)tape[(at - 1u) & FEED_TAPE_MASK], p1 = (float)tape[at & FEED_TAPE_MASK];
             for (int i = 0; i < span; i++) {
                 const float p2 = (float)tape[(at + 1u + (uint32_t)i) & FEED_TAPE_MASK];
@@ -4714,13 +4745,18 @@ static float random_around(float v, float amount)
     return lo + (hi - lo) * grain_rand();
 }
 
+#define INTERVAL_SLACK 1.0f        /* semitones past the range, so a PITCH or a CV
+                                    * a little off a note keeps its octaves */
+static int interval_fits(float st)
+{
+    return st >= PITCH_SEMIS_MIN - INTERVAL_SLACK && st <= PITCH_SEMIS_MAX + INTERVAL_SLACK;
+}
+
 /* A random voltage on PITCH, at st semitones: one of the intervals below, so
  * whatever is drawn is in tune with the rest. PITCH as it is always has a
  * weight of 1; the others come in over a third of amount (0..1) each, up to
  * the same: the octaves, then the fifth up, then the fourth down (a fifth, an
  * octave lower). Intervals that would leave the shifter's range sit out. */
-#define INTERVAL_SLACK 1.0f        /* semitones past the range, so a PITCH or a CV
-                                    * a little off a note keeps its octaves */
 #define STEP_S_LO  0.6f            /* how long the steady head keeps one */
 #define STEP_S_HI  2.0f
 static float random_interval(float st, float amount)
@@ -4730,7 +4766,7 @@ static float random_interval(float st, float amount)
     float w[4], total = 1.0f;
     for (int i = 0; i < 4; i++) {
         w[i] = 3.0f * amount - from[i];
-        w[i] = w[i] < 0.0f || fabsf(st + iv[i]) > PITCH_SEMIS_MAX + INTERVAL_SLACK ? 0.0f : w[i] > 1.0f ? 1.0f : w[i];
+        w[i] = w[i] < 0.0f || !interval_fits(st + iv[i]) ? 0.0f : w[i] > 1.0f ? 1.0f : w[i];
         total += w[i];
     }
     float u = grain_rand() * total - 1.0f;
@@ -4827,6 +4863,7 @@ static void feed_grain_start(float len_s, float behind_s, float shifted, float s
     d += loop_clean_morph * reach * (float)FEED_REACH * grain_rand();
     /* Room for its travel, as far as there is any. */
     const float travel = (h->speed - 1.0f) * len, near = (float)(FEED_NEAR + 4) +
+                (fabsf(h->speed) > FEED_HALF_AT ? 24.0f * fabsf(h->speed) : 0.0f) +   /* a fast block reads well ahead */
                 (h->base != 0.0f ? tape_depth * (float)TAPE_ROOM * (len < 0.4f * (float)REVERB_FS_HZ ? len / (0.4f * (float)REVERB_FS_HZ) : 1.0f) : 0.0f), far = (float)FEED_REACH;
     if (d < near + travel) d = near + travel;
     if (d > far + travel) d = far + travel;
@@ -4866,7 +4903,7 @@ static void feed_heads_run(void)
     float st = pitch_semis_target;
     if (pitch_random > 0.0f) {
         feed_step_s -= (float)REVERB_BLOCK / (float)REVERB_FS_HZ;
-        if (feed_step_s <= 0.0f || fabsf(st + feed_step) > PITCH_SEMIS_MAX + INTERVAL_SLACK) {
+        if (feed_step_s <= 0.0f || !interval_fits(st + feed_step)) {
             feed_step = random_interval(st, pitch_random);
             feed_step_s = STEP_S_LO + (STEP_S_HI - STEP_S_LO) * grain_rand();
         }
