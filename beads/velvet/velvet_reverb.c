@@ -324,25 +324,22 @@ float reverb_tilt_hz = 930.0f;
 
 /* ==== Decay-matched loop shelves ====
  *   REVERB_LOOP_T60_SHELVES 1: while reverb_t60_shelves_on, the loop's shelf
- *     gains come from decay-time ratios instead of fixed dB per trip. A line
- *     loses 20*log10(feedback) dB per trip in the mids; for its highs to ring
- *     r times as long they must lose 1/r as much, so the high shelf is
- *     20*log10(feedback) * (1/r - 1). Both lines share the feedback, so they
- *     share the shelf too. The highs' extra
- *     loss is taken at Size's midpoint whatever Size is, so how fast the
- *     sound darkens is Tone's alone. r for the highs runs from
- *     reverb_t60_hi_ratio_min at Tone 0 to reverb_t60_hi_ratio_max at Tone 1 (exponential); the lows use
- *     reverb_t60_lo_ratio. Corners are unchanged (low fixed, high from Tone);
- *     r above 1 is a boost, still stable since the loop gain stays below 1.
- *     The shelf gains are worked out with the macros (velvet_reverb_recompute_
- *     macros), not per block. While on, reverb_fb_low/high_shelf_db are unused. */
+ *     gains come from decay rates instead of fixed dB per trip. The highs lose
+ *     so many dB a second more than the mids, set by Tone alone (TONE_HI_DB_S),
+ *     so how fast the sound darkens is the same whatever its decay. The lows
+ *     go by the mids: a line loses 20*log10(feedback) dB per trip there, and
+ *     for the lows to ring r times as long (reverb_t60_lo_ratio) they must lose
+ *     1/r as much, so the low shelf is 20*log10(feedback) * (1/r - 1); r above
+ *     1 is a boost, still stable since the loop gain stays below 1. Both lines
+ *     share the feedback, so they share the shelves too. Corners are unchanged
+ *     (low fixed, high from Tone). The gains are worked out with the macros
+ *     (velvet_reverb_recompute_macros), not per block. While on,
+ *     reverb_fb_low/high_shelf_db are unused. */
 #ifndef REVERB_LOOP_T60_SHELVES
 #define REVERB_LOOP_T60_SHELVES 1
 #endif
 #if REVERB_LOOP_T60_SHELVES
 int   reverb_t60_shelves_on   = 1;
-float reverb_t60_hi_ratio_min = 0.10f;
-float reverb_t60_hi_ratio_max = 0.53f;
 float reverb_t60_lo_ratio     = 0.49f;
 static float t60_hs_db, t60_ls_db;   /* the shelf gains they give, dB per trip */
 #endif
@@ -353,12 +350,16 @@ static float t60_hs_db, t60_ls_db;   /* the shelf gains they give, dB per trip *
  *       bottom: the output low-pass closes and the highs decay faster
  *       together, so the whole reverb is duller, its start included;
  *     - clockwise leaves the output low-pass open and only shortens the highs'
- *       decay, from reverb_t60_hi_ratio_max of the mids' at noon to
- *       TONE_FADE_RATIO_MIN, so it starts bright and darkens as it decays.
+ *       decay, so it starts bright and darkens as it decays.
+ *   The highs lose TONE_HI_DB_S a second more than the mids at noon, rising
+ *   exponentially to TONE_HI_DULL_DB_S fully counter-clockwise and
+ *   TONE_HI_FADE_DB_S fully clockwise.
  *   Both sides start from the same settings at noon, so crossing it is
  *   smooth. The shelf corner rises to TONE_FADE_HZ clockwise: lower, it takes
  *   the mids with it at these rates. */
-#define TONE_FADE_RATIO_MIN  0.06f
+#define TONE_HI_DB_S         4.0f
+#define TONE_HI_DULL_DB_S    70.0f
+#define TONE_HI_FADE_DB_S    120.0f
 #define TONE_FADE_HZ         3000.0f
 int reverb_tone_two_way = 1;
 static float tone_fade = 0.0f;       /* 0 at noon .. 1 fully clockwise */
@@ -825,17 +826,12 @@ void velvet_reverb_recompute_macros(void)
     if (fb > 0.999f) fb = 0.999f;
     if (fb > 0.0f) {
         float mid_db = 20.0f * log10f(fb);
-        float hi_r = reverb_t60_hi_ratio_min * powf(reverb_t60_hi_ratio_max / reverb_t60_hi_ratio_min, tone_t);
+        float hi_db_s = TONE_HI_DULL_DB_S * powf(TONE_HI_DB_S / TONE_HI_DULL_DB_S, tone_t);
         if (tone_fade > 0.0f) {
-            const float x = 1.0f - tone_fade;
-            hi_r = TONE_FADE_RATIO_MIN * powf(reverb_t60_hi_ratio_max / TONE_FADE_RATIO_MIN, x * sqrtf(x));
+            hi_db_s = TONE_HI_DB_S * powf(TONE_HI_FADE_DB_S / TONE_HI_DB_S, tone_fade);
             reverb_fb_high_shelf_hz += tone_fade * (TONE_FADE_HZ - reverb_fb_high_shelf_hz);
         }
-        /* The highs' extra loss is so many dB a second whatever the decay, so
-         * only Tone sets how fast the sound darkens: what the ratio gives at
-         * the T60 of Size's midpoint. (Taken of the T60 itself, a longer decay
-         * would stay bright for longer too.) */
-        t60_hs_db = -60.0f * LOOP_T60_REF_S / (0.75f * T2_SPAN_MAX_S) * (1.0f / hi_r - 1.0f);
+        t60_hs_db = -LOOP_T60_REF_S * hi_db_s;
         float lo_r = reverb_t60_lo_ratio * powf(LOW_END_RATIO / reverb_t60_lo_ratio, reverb_low_end);
         const float lo_max = LOW_END_T60_MAX * mid_db * (-1.0f / (60.0f * LOOP_T60_REF_S));
         if (lo_r > 1.0f && lo_r > lo_max) lo_r = lo_max > 1.0f ? lo_max : 1.0f;
@@ -1853,7 +1849,7 @@ REVERB_CONV_FN static void t2_conv_blocked(const int16_t *rows, int32_t *acc, in
  * Size ~0.7 whatever Tone said. So T2's taps are split by age into
  * T2_ABS_SEGS segments, and a segment's taps are cut by its age (its middle)
  * times t2_abs_db_s: the first pass darkens at the loop's pace and the
- * repeats carry it on. Tone sets the pace through reverb_t60_hi_ratio. The
+ * repeats carry it on. Tone sets the pace (TONE_HI_DB_S). The
  * shelves nest: each segment's taps go through its own shelf and then every
  * earlier segment's, and each shelf cuts only the step from the segment
  * before, so the cut builds up from small shelves as the loop's passes build
