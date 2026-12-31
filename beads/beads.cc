@@ -30,17 +30,12 @@
 //   work as on Beads (RandomizedParameter): with the CV jack patched, clockwise
 //   scales the CV and counter-clockwise lets the CV set an amount of random
 //   modulation; with it unpatched the knob is an attenurandomizer, a random
-//   walk whose depth grows either side of noon, fast clockwise and slow
-//   counter-clockwise. Two of them, unpatched, act on each grain instead
-//   (DENSITY below 3 o'clock):
-//     PITCH's   Counter-clockwise spreads the grains' pitches, up to 12
-//               semitones either way of where each would be (at any DENSITY
-//               it makes grains of what REVERB shifts); clockwise sets the
-//               chance that a grain takes PITCH's interval, none at noon to
-//               all of them fully clockwise, over and above REVERB's share.
-//     SIZE's    Clockwise sets the chance that a grain plays backwards, none
-//               at noon to all of them fully clockwise (forwards, while SEED
-//               reverses). Counter-clockwise is the slow walk, of the length.
+//   voltage in the CV's place, on the same parameter, deeper either side of
+//   noon. For TIME and SHAPE, and PITCH in the steady reverb, it is a random
+//   walk, fast clockwise and slow counter-clockwise. For SIZE and PITCH in
+//   grains (DENSITY below 3 o'clock) each grain draws its own as it starts:
+//   clockwise evenly spread, counter-clockwise mostly small with a few large.
+//   PITCH's, like the knob and its CV, moves only what REVERB shifts.
 //   Patching is sensed by Beads' normalization probe.
 //   DENSITY knob        Density macro (+ DENSITY CV). Down from fully
 //                       clockwise (the full set, the DLD's sound) to 3
@@ -195,9 +190,9 @@ volatile float tone_target = 0.5f;
 volatile float density_target = 1.0f;
 volatile float pitch_target = 0.0f;
 volatile float pitch_mix_target = 0.0f;
-volatile float pitch_spread_target = 0.0f;
-volatile float pitch_chance_target = 0.0f;
-volatile float reverse_chance_target = 0.0f;
+volatile float pitch_random_target = 0.0f;
+volatile float pitch_wander_target = 0.0f;
+volatile float grain_random_target = 0.0f;
 volatile bool freeze_latched = false;
 volatile bool frozen = false;
 volatile bool reverse_latched = false;
@@ -325,15 +320,25 @@ static inline int16_t SaturateInt16(float x) {
   return static_cast<int16_t>(x);
 }
 
-// An attenurandomizer's clockwise half as a chance, 0 to 1, with a little room
-// at noon so that a knob left there gives none.
-static inline float AboveNoon(float a) {
-  return std::max(std::min((a - 0.03f) * (1.0f / 0.95f), 1.0f), 0.0f);
+// A parameter whose random voltage each grain draws for itself: the knob and
+// its CV are left in base, and what is returned is how far the random reaches,
+// -1 to 1 of the range (the sign picks its distribution). With a CV patched,
+// counter-clockwise lets the CV set it.
+static inline float SplitRandom(RandomizedParameter* p, float range) {
+  float amount = p->attenuverter;
+  if (p->has_cv) {
+    if (amount >= 0.0f) {
+      p->base += amount * p->cv;
+      return 0.0f;
+    }
+    amount *= std::min(std::max(p->cv, 0.0f) / range, 1.0f);
+  }
+  return amount;
 }
 
 // The random walks behind the attenurandomizers, one per parameter, at the
 // rate Beads' own (its pitch modulation) uses.
-RandomWalkModulation time_walk, size_walk, shape_walk, pitch_walk;
+RandomWalkModulation time_walk, shape_walk, pitch_walk;
 const float kWalkFrequency = 0.2f / float(kSampleRate);
 
 // The normalization probe is audible on unpatched audio inputs, and the
@@ -381,11 +386,8 @@ void Process(
   p.attenuverter = cv_reader.pot(POTS_ADC_CHANNEL_SIZE_AMOUNT);
   p.has_cv = !nd.normalized(NORMALIZATION_DETECTOR_CHANNEL_SIZE_CV);
   p.cv = cv_reader.cv(CV_ADC_CHANNEL_SIZE);
-  // Unpatched and clockwise it is the chance that a grain is reversed.
-  const float reverse_chance = p.has_cv ? 0.0f : AboveNoon(p.attenuverter);
-  if (!p.has_cv && p.attenuverter > 0.0f) p.attenuverter = 0.0f;
-  reverse_chance_target = reverse_chance;
-  grain_size_target = p.value(&size_walk, size, 1.0f, true);
+  grain_random_target = SplitRandom(&p, 1.0f);
+  grain_size_target = p.base;
 
   p.base = cv_reader.pot(POTS_ADC_CHANNEL_SHAPE);
   p.attenuverter = cv_reader.pot(POTS_ADC_CHANNEL_SHAPE_AMOUNT);
@@ -395,20 +397,16 @@ void Process(
 
   // PITCH pot is already in semitones (LAW_DETUNE) and the CV reads in
   // semitones, so the attenuverter fully clockwise is 1 V/oct. The random
-  // walk spans the reverb's ±12 (Beads' own spans its ±24); the reverb
+  // voltage spans the reverb's ±12 (Beads' own spans its ±24); the reverb
   // clamps the sum to ±12.
   p.base = cv_reader.pot(POTS_ADC_CHANNEL_PITCH);
   p.attenuverter = cv_reader.pot(POTS_ADC_CHANNEL_PITCH_AMOUNT);
   p.has_cv = !nd.normalized(NORMALIZATION_DETECTOR_CHANNEL_PITCH_CV);
   p.cv = cv_reader.cv(CV_ADC_CHANNEL_PITCH);
-  // Unpatched, the attenurandomizer sets the grains' own randomness: counter-
-  // clockwise a spread of all their pitches (cubed, so a gentle detune at first),
-  // clockwise the chance that a grain takes PITCH's interval, on top of the
-  // share REVERB shifts.
-  const float a = p.has_cv ? 0.0f : p.attenuverter;
-  pitch_target = p.has_cv ? p.value(&pitch_walk, size, 12.0f, false) : p.base;
-  pitch_spread_target = a < 0.0f ? -12.0f * a * a * a : 0.0f;
-  pitch_chance_target = AboveNoon(a);
+  const float pitch_random = SplitRandom(&p, 12.0f);
+  pitch_target = p.base;
+  pitch_random_target = pitch_random;
+  pitch_wander_target = pitch_random * 12.0f * pitch_walk.value(pitch_random, size);
 
   // As on Beads, an unpatched DENSITY input is ignored (it carries the probe).
   float density = cv_reader.pot(POTS_ADC_CHANNEL_DENSITY);
@@ -537,7 +535,6 @@ void Init() {
   // Prescaler 2 at 48 kHz, as Beads sets it.
   normalization_detector.Init(2);
   time_walk.Init(kWalkFrequency);
-  size_walk.Init(kWalkFrequency);
   shape_walk.Init(kWalkFrequency);
   pitch_walk.Init(kWalkFrequency);
 
@@ -603,14 +600,14 @@ int main(void) {
     // picks the change up inside poll, so calling them every pass is cheap.
     velvet_reverb_apply_size_macro(size_target);
     velvet_reverb_set_grain_size(grain_size_target);
+    velvet_reverb_set_grain_random(grain_random_target);
     velvet_reverb_apply_tone_macro(tone_target);
     velvet_reverb_apply_density_macro(density_target);
     velvet_reverb_set_pitch(pitch_target);
     velvet_reverb_set_pitch_mix(pitch_mix_target);
-    velvet_reverb_set_pitch_random(pitch_spread_target, pitch_chance_target);
+    velvet_reverb_set_pitch_random(pitch_random_target, pitch_wander_target);
     velvet_reverb_set_freeze(frozen);
     velvet_reverb_set_reverse(reversed);
-    velvet_reverb_set_reverse_chance(reverse_chance_target);
     UpdateMix();
     PollAndMeasure();
   }

@@ -309,6 +309,10 @@ void velvet_reverb_apply_size_macro   (float v);
 /* Grain length (Density's bottom half, see GRAIN_U), 0..1: GRAIN_LEN_MIN_S to
  * GRAIN_LEN_MAX_S, exponentially. */
 void velvet_reverb_set_grain_size(float v);
+/* A random voltage on the grain length, a fresh one for each grain: amount is
+ * how much of the knob's range it reaches, 0..1 spread evenly, 0..-1 mostly
+ * small with a few large. */
+void velvet_reverb_set_grain_random(float amount);
 
 /* Pitch shift, by read heads on the reverb's feed, ahead of the cascade: the
  * dense reverb is shifted as smoothly as the plain one sounds, and each grain
@@ -317,14 +321,14 @@ void velvet_reverb_set_grain_size(float v);
  * set_pitch takes semitones, -12..+12, and may move freely (a 1 V/oct input):
  * the steady reverb glides with a ~5 ms time constant, and the grains that
  * start next take it. set_pitch_mix sets the shifted share, 0 = none, 0.5 =
- * equal, 1 = shifted only. set_pitch_random is for grains: spread moves each
- * one, shifted or not, up to that many semitones either way of its pitch,
- * evenly over what of that lies within ±12; chance (0..1) shifts that share of the grains the mix leaves
- * unshifted. set_octave is the DLD's switch: ±1 = an octave at the equal
+ * equal, 1 = shifted only. set_pitch_random is a random voltage on the pitch:
+ * amount, as set_grain_random's, for each shifted grain, reaching up to 12
+ * semitones either way within ±12; wander, in semitones, is what the steady
+ * reverb's has got to, for the caller to move. set_octave is the DLD's switch: ±1 = an octave at the equal
  * blend, 0 = off. */
 void velvet_reverb_set_pitch(float semitones);
 void velvet_reverb_set_pitch_mix(float mix);
-void velvet_reverb_set_pitch_random(float spread, float chance);
+void velvet_reverb_set_pitch_random(float amount, float wander);
 void velvet_reverb_set_octave(int8_t octave);
 /* Freeze: the sustain loop holds what it has, taking no new input and not
  * decaying, while the cascade keeps reverberating it. Ramps over ~20 ms. */
@@ -335,10 +339,8 @@ void velvet_reverb_set_freeze(int on);
 void velvet_reverb_set_modulation(float amount);
 /* Reverse: nonzero plays the reverb's feed backwards. The steady reverb turns
  * round over about 20 ms; a grain keeps the direction it started with, so each
- * one starts the way this is set at that moment. set_reverse_chance, 0..1, is
- * for grains only: how many of them go the other way. */
+ * one starts the way this is set at that moment. */
 void velvet_reverb_set_reverse(int on);
-void velvet_reverb_set_reverse_chance(float chance);
 void velvet_reverb_recompute_macros   (void);
 
 #ifdef __cplusplus

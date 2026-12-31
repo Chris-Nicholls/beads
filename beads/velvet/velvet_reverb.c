@@ -928,18 +928,15 @@ static float width_target = 1.0f, width_morph = 1.0f;   /* x REVERB_STEREO_WIDTH
  *     mostly. It starts further back if its speed needs the room, and one that
  *     needs more than the tape holds jumps as a steady head does.
  * velvet_reverb_set_pitch_mix sets the shifted share, of the steady heads and
- * of the grains alike. velvet_reverb_set_pitch_random adds, for grains only:
- *   - a chance that a grain which the mix leaves unshifted is shifted after
- *     all. Steady heads take no notice, so the dense reverb has none of it;
- *   - a spread, semitones either way at random around each grain's own pitch,
- *     shifted or not, drawn evenly from what of that lies within ±12. A steady
- *     head has one pitch, so a spread turns the shifted ones into grains at
- *     any Density, GRAIN_OVERLAP_MAX of them where Density has none.
+ * of the grains alike. velvet_reverb_set_pitch_random and _set_grain_random
+ * are random voltages added to PITCH and SIZE, a fresh one for each grain
+ * (random_around). The steady head has no grains to draw them for, so its
+ * pitch wanders instead, as smooth as ever. A grain is followed by a gap in
+ * proportion to its own length, so mixed lengths keep Density's overlap.
  * The tape always runs forwards, and a head may play it backwards (its speed
  * is then negative): it falls behind the write point by 1 + the speed, and
  * jumps back near it before it runs out of tape. A grain keeps the direction
- * it starts with: velvet_reverb_set_reverse's, or the other one by
- * velvet_reverb_set_reverse_chance. The 1x steady head is the feed itself, so
+ * it starts with. The 1x steady head is the feed itself, so
  * its reverse is the sustain loop's (see do_predelay). */
 #define GRAIN_U          DENSITY_BUILD_U
 #define GRAIN_FADE_U     0.15f
@@ -970,7 +967,9 @@ static float grain_mix_target = 0.0f, grain_mix_morph = 0.0f;
 /* How much of T2's energy is gathered on its first tap. */
 static float t2_fold_target = 0.0f, t2_fold_morph = 0.0f;
 static float grain_overlap = GRAIN_OVERLAP_MAX;
-static float grain_len_s = 0.1f;
+static float grain_len_s = 0.1f;                  /* at the SIZE knob */
+static float grain_size_u = 0.35f;                 /* SIZE, 0..1 */
+static volatile float grain_random = 0.0f;         /* -1..1, see random_around */
 typedef struct {
     float b0, b1, b2, a1, a2;
     float z1, z2;
@@ -997,7 +996,6 @@ static uint8_t feed_sought;           /* a jump has been searched for this block
 static float feed_plain_run;          /* the 1x steady head's gain, as the last block ended */
 static float feed_grain_gain;         /* a grain's peak, smoothed */
 static float feed_semis_run;          /* the shifted steady head's pitch, gliding */
-static float feed_spread_run;         /* how much of the shifted share the spread has made grains */
 /* The shifted share of the energy (set_pitch_mix), and what grains draw their
  * places by. */
 static float pitch_share_morph = 0.0f;
@@ -1052,7 +1050,13 @@ void velvet_reverb_apply_density_macro(float v)
 void velvet_reverb_set_grain_size(float v)
 {
     if (v < 0.0f) v = 0.0f; else if (v > 1.0f) v = 1.0f;
+    grain_size_u = v;
     grain_len_s = GRAIN_LEN_MIN_S * powf(GRAIN_LEN_MAX_S / GRAIN_LEN_MIN_S, v);
+}
+
+void velvet_reverb_set_grain_random(float amount)
+{
+    grain_random = amount < -1.0f ? -1.0f : amount > 1.0f ? 1.0f : amount;
 }
 /* No top saturation here: the windows' top is not the sensitive end. */
 void velvet_reverb_apply_size_macro   (float v) { PROF_PANEL_IGNORED(); set_macro_value(MACRO_SIZE, v); }
@@ -1129,8 +1133,8 @@ static float fb_hs_hz_morph = 2000.0f;
 #define PITCH_SEMIS_MAX  12.0f
 static volatile float pitch_semis_target  = 0.0f;
 static volatile float pitch_mix_target    = 0.0f;
-static volatile float pitch_spread_target = 0.0f;   /* semitones either way */
-static volatile float pitch_chance_target = 0.0f;   /* that an unshifted grain is shifted */
+static volatile float pitch_random = 0.0f;           /* the grains', -1..1, see random_around */
+static volatile float pitch_wander = 0.0f;           /* the steady head's, semitones */
 
 /* ==== Pre-delay sustain engine state ====
  * Two float feedback delay lines in SDRAM (see velvet_reverb.h). Shared loop
@@ -3335,7 +3339,7 @@ static void update_morph_state(void)
      * the default 170 Hz to 85), so the shifted-down tail keeps its low end.
      * The morph glides it. */
     float hpf_goal = reverb_hpf_hz;
-    if ((pitch_mix_target > 0.0f || pitch_chance_target > 0.0f) && pitch_semis_target < 0.0f)
+    if (pitch_mix_target > 0.0f && pitch_semis_target < 0.0f)
         hpf_goal *= powf(2.0f, pitch_semis_target * (1.0f / 12.0f));
     hpf_hz_morph   += ALPHA_WINDOW_MORPH * (hpf_goal               - hpf_hz_morph);
     fb_hs_hz_morph += ALPHA_WINDOW_MORPH * (reverb_fb_high_shelf_hz - fb_hs_hz_morph);
@@ -3795,7 +3799,6 @@ void velvet_reverb_set_freeze(int on)
  * and turn round themselves. Like freeze, reverse takes the feed at least
  * FREEZE_MIX_MIN from the lines. */
 static volatile uint8_t reverse_request = 0;
-static volatile float reverse_chance = 0.0f;     /* that a grain goes the other way */
 static float feed_fwd[REVERB_BLOCK], feed_fwd_r[REVERB_BLOCK];
 static const float *feed_src = predelay_out, *feed_src_r = predelay_out_r;   /* what the tape takes */
 static float reverse_amt = 0.0f;
@@ -3804,11 +3807,6 @@ static float pd_rev   [REVERB_BLOCK] CCM_ATTR;   /* reverse amount per sample, 0
 void velvet_reverb_set_reverse(int on)
 {
     reverse_request = on ? 1u : 0u;
-}
-
-void velvet_reverb_set_reverse_chance(float chance)
-{
-    reverse_chance = chance < 0.0f ? 0.0f : chance > 1.0f ? 1.0f : chance;
 }
 static uint32_t pd_wb_idx = 0;          /* ring index of the pending line-B write-back */
 static uint8_t  pd_wb_pending = 0;
@@ -4078,10 +4076,10 @@ void velvet_reverb_set_pitch_mix(float mix)
     pitch_mix_target = mix;
 }
 
-void velvet_reverb_set_pitch_random(float spread, float chance)
+void velvet_reverb_set_pitch_random(float amount, float wander)
 {
-    pitch_spread_target = spread < 0.0f ? 0.0f : spread > PITCH_SEMIS_MAX ? PITCH_SEMIS_MAX : spread;
-    pitch_chance_target = chance < 0.0f ? 0.0f : chance > 1.0f ? 1.0f : chance;
+    pitch_random = amount < -1.0f ? -1.0f : amount > 1.0f ? 1.0f : amount;
+    pitch_wander = wander;
 }
 
 /* The DLD's octave switch: an octave either way at the equal blend, or off. */
@@ -4523,7 +4521,6 @@ static void feed_heads_init(void)
     feed_plain_run = 1.0f;
     feed_grain_gain = 0.0f;
     feed_semis_run = pitch_semis_target;
-    feed_spread_run = 0.0f;
 }
 
 /* The delay from lo to lo + FEED_SEEK whose surroundings, FEED_SEEK_ROOM
@@ -4699,27 +4696,37 @@ static void feed_head_run(FeedHead *h, float amp, float *out_l, float *out_r)
     feed_delay_step(&h->di, &h->df, slip);
 }
 
+/* A knob at v, given a random voltage: amount, -1..1, is how much of span it
+ * reaches either way. As on Beads, clockwise (above 0) spreads it evenly, and
+ * counter-clockwise keeps most near v with a few far out. What would fall
+ * outside lo..hi is drawn inside instead, not piled up at its end. */
+static float random_around(float v, float amount, float span, float lo, float hi)
+{
+    if (amount == 0.0f) return v;
+    float reach = amount > 0.0f ? amount : -3.0f * amount * grain_rand();
+    if (reach > 1.0f) reach = 1.0f;
+    reach *= span;
+    if (lo < v - reach) lo = v - reach;
+    if (hi > v + reach) hi = v + reach;
+    return lo + (hi - lo) * grain_rand();
+}
+
 /* Starts a grain that is due since behind_s ago, shifted with the given
  * chance; scatter, 0..1, is how far over the tape and the stereo field. */
-static void feed_grain_start(float behind_s, float shifted, float scatter)
+static void feed_grain_start(float len_s, float behind_s, float shifted, float scatter)
 {
-    const float len = grain_len_s * (float)REVERB_FS_HZ, phase = behind_s / grain_len_s;
+    const float len = len_s * (float)REVERB_FS_HZ, phase = behind_s / len_s;
     if (feed_grain_count >= FEED_HEADS || phase >= 1.0f) return;
     FeedHead *h = &feed_grain[feed_grain_count++];
     memset(h, 0, sizeof *h);
     h->phase = phase;
     h->dphase = (float)REVERB_BLOCK / len;
-    float st = grain_rand() < shifted ? pitch_semis_target : 0.0f;
-    const float spread = pitch_spread_target;
-    if (spread > 0.0f) {
-        const float lo = st - spread > -PITCH_SEMIS_MAX ? st - spread : -PITCH_SEMIS_MAX;
-        const float hi = st + spread <  PITCH_SEMIS_MAX ? st + spread :  PITCH_SEMIS_MAX;
-        st = lo + (hi - lo) * grain_rand();
-    }
-    h->speed = st != 0.0f ? powf(2.0f, st * (1.0f / 12.0f)) : 1.0f;
-    const float chance = reverse_chance;
-    int back = reverse_request;
-    if (chance > 0.0f && grain_rand() < chance) back = !back;
+    if (grain_rand() < shifted)
+        h->speed = powf(2.0f, (1.0f / 12.0f) * random_around(pitch_semis_target, pitch_random,
+                                                             PITCH_SEMIS_MAX, -PITCH_SEMIS_MAX, PITCH_SEMIS_MAX));
+    else
+        h->speed = 1.0f;
+    const int back = reverse_request;
     if (back) h->speed = -h->speed;
     float d = (float)FEED_NEAR + 0.03f * (float)REVERB_FS_HZ * grain_rand();
     float total = 0.0f;
@@ -4761,9 +4768,8 @@ static void feed_grain_start(float behind_s, float shifted, float scatter)
 }
 
 /* The feed through the heads, in place in predelay_out. Its energy is split:
- * with Density's grain share m, the shifted share p and the spread's s, the 1x
- * steady head keeps (1 - m)(1 - p), the shifted one p(1 - m)(1 - s), and the
- * grains the rest. grain_overlap sine windows add to grain_overlap / 2 in
+ * with Density's grain share m and the shifted share p, the 1x steady head
+ * keeps (1 - m)(1 - p), the shifted one p(1 - m), and the grains the rest. grain_overlap sine windows add to grain_overlap / 2 in
  * energy, hence their peak (held at GRAIN_OVERLAP_FULL's below that). */
 static void feed_heads_run(void)
 {
@@ -4773,16 +4779,13 @@ static void feed_heads_run(void)
         feed_l[at + (uint32_t)n] = clamp_f_to_int16(feed_src[n] * scale);
         feed_r[at + (uint32_t)n] = clamp_f_to_int16(feed_src_r[n] * scale);
     }
-    /* Half a semitone of spread is enough to go all the way to grains. */
-    float s = 2.0f * pitch_spread_target;
-    if (s > 1.0f) s = 1.0f;
-    feed_spread_run += 0.02f * (s - feed_spread_run);
-    if (fabsf(s - feed_spread_run) < 1e-4f) feed_spread_run = s;
-    feed_semis_run += PITCH_ALPHA * (pitch_semis_target - feed_semis_run);
+    float st = pitch_semis_target + pitch_wander;
+    if (st > PITCH_SEMIS_MAX) st = PITCH_SEMIS_MAX; else if (st < -PITCH_SEMIS_MAX) st = -PITCH_SEMIS_MAX;
+    feed_semis_run += PITCH_ALPHA * (st - feed_semis_run);
 
     const float m = grain_mix_morph, p = pitch_share_morph;
-    const float e_plain = (1.0f - m) * (1.0f - p), e_shift = p * (1.0f - m) * (1.0f - feed_spread_run);
-    const float e_grains = 1.0f - e_plain - e_shift;
+    const float e_plain = (1.0f - m) * (1.0f - p), e_shift = p * (1.0f - m);
+    const float e_grains = m;
     const float plain = sqrtf(e_plain), shift = sqrtf(e_shift);
     feed_sought = 0;
     if (plain == 1.0f && feed_plain_run == 1.0f && feed_steady.amp == 0.0f && feed_grain_count == 0) {
@@ -4822,12 +4825,18 @@ static void feed_heads_run(void)
         if (grain_overlap < GRAIN_OVERLAP_FULL)
             jitter += (GRAIN_JITTER_SPARSE - GRAIN_JITTER) * (GRAIN_OVERLAP_FULL - grain_overlap) *
                       (1.0f / (GRAIN_OVERLAP_FULL - GRAIN_OVERLAP_MIN));
-        const float by_mix = (p - e_shift) / e_grains;
-        const float shifted = by_mix + (1.0f - by_mix) * pitch_chance_target;
         grain_next -= (float)REVERB_BLOCK / (float)REVERB_FS_HZ / gap;
         while (grain_next <= 0.0f) {
-            feed_grain_start(-grain_next * gap, shifted, m);
-            grain_next += 1.0f + jitter * (2.0f * grain_rand() - 1.0f);
+            float len_s = grain_len_s, wait = 1.0f;
+            const float amount = grain_random;
+            if (amount != 0.0f) {
+                len_s = GRAIN_LEN_MIN_S * powf(GRAIN_LEN_MAX_S / GRAIN_LEN_MIN_S,
+                                               random_around(grain_size_u, amount, 1.0f, 0.0f, 1.0f));
+                wait = len_s / grain_overlap;
+                wait = (wait < GRAIN_GAP_MAX_S ? wait : GRAIN_GAP_MAX_S) / gap;
+            }
+            feed_grain_start(len_s, -grain_next * gap, p, m);
+            grain_next += wait * (1.0f + jitter * (2.0f * grain_rand() - 1.0f));
         }
     } else {
         grain_next = 0.0f;
