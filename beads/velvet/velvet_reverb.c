@@ -931,7 +931,9 @@ static float width_target = 1.0f, width_morph = 1.0f;   /* x REVERB_STEREO_WIDTH
  * of the grains alike. velvet_reverb_set_pitch_random and _set_grain_random
  * are random voltages added to PITCH and SIZE, a fresh one for each grain
  * (random_around). The steady head has no grains to draw them for, so its
- * pitch wanders instead, as smooth as ever. A grain is followed by a gap in
+ * pitch wanders instead, as smooth as ever. Below 0 PITCH's is a tape
+ * machine's wow and flutter: one transport (tape_step) bends every shifted
+ * head as it plays, grains and steady alike, in step. A grain is followed by a gap in
  * proportion to its own length, so mixed lengths keep Density's overlap.
  * The tape always runs forwards, and a head may play it backwards (its speed
  * is then negative): it falls behind the write point by 1 + the speed, and
@@ -983,6 +985,7 @@ typedef struct {
     float df, xdf, speed, xspeed;     /* speed < 0: backwards */
     int32_t xleft;                    /* crossfade samples left */
     float corr;                       /* how well the two reads match, 0..1 */
+    float base;                       /* a shifted grain's speed before the transport's; 0: 1x */
     float phase, dphase;              /* through its window, and that a block (0: steady) */
     float amp;                        /* the gain the last block ended on */
     float l, r;
@@ -995,6 +998,7 @@ static uint32_t feed_wr;              /* the tape's write index at the block's s
 static uint8_t feed_sought;           /* a jump has been searched for this block */
 static float feed_plain_run;          /* the 1x steady head's gain, as the last block ended */
 static float feed_grain_gain;         /* a grain's peak, smoothed */
+static float tape_depth = 0.0f;        /* wow and flutter's, 0..1, gliding (tape_step) */
 static float feed_semis_run;          /* the shifted steady head's pitch, gliding */
 /* The shifted share of the energy (set_pitch_mix), and what grains draw their
  * places by. */
@@ -1133,7 +1137,7 @@ static float fb_hs_hz_morph = 2000.0f;
 #define PITCH_SEMIS_MAX  12.0f
 static volatile float pitch_semis_target  = 0.0f;
 static volatile float pitch_mix_target    = 0.0f;
-static volatile float pitch_random = 0.0f;           /* the grains', -1..1, see random_around */
+static volatile float pitch_random = 0.0f;           /* 0..1 the grains', see random_around; below 0 tape_step's depth */
 static volatile float pitch_wander = 0.0f;           /* the steady head's, semitones */
 
 /* ==== Pre-delay sustain engine state ====
@@ -4590,6 +4594,8 @@ static void feed_head_place(FeedHead *h, int32_t reach)
      * further back stands in, shifted by the same at both ends. */
     const int32_t back = h->di < FEED_SEEK_ROOM ? FEED_SEEK_ROOM - h->di : 0;
     int32_t lo = slip < 0.0f ? h->di + FEED_JUMP - FEED_SEEK / 2 : FEED_NEAR + FEED_SEEK_ROOM;
+    /* Only the transport moves it: it needs room for that, not a long run. */
+    if (tape_depth > 0.0f && slip < 0.0f && slip > -0.1f) lo = FEED_NEAR + FEED_SEEK_ROOM;
     if (lo > FEED_REACH - FEED_SEEK) lo = FEED_REACH - FEED_SEEK;
     h->xdi = h->di; h->xdf = h->df; h->xspeed = h->speed; h->xleft = FEED_XFADE;
     h->di = feed_seek(h->di + back, lo + back, &h->corr) - back;
@@ -4711,6 +4717,59 @@ static float random_around(float v, float amount, float span, float lo, float hi
     return lo + (hi - lo) * grain_rand();
 }
 
+/* ==== Wow and flutter ====
+ * How far the transport is ahead or behind, in ms at full depth, by the
+ * recipe of the wet Flutter effect (wet_fx.c), about twice as deep:
+ *   wow      a slow swing, its rate and depth (half to all) new every cycle
+ *   flutter  band-limited noise
+ *   drift    a wander to a new place every 1.5 to 5 s
+ * Its slope is the change of speed: up to about a semitone at full depth. The
+ * depth goes by the square of the knob, so its first half is a machine in fair
+ * order. What it adds to a head's delay stays within TAPE_ROOM. */
+#define TAPE_WOW_HZ_LO  0.35f
+#define TAPE_WOW_HZ_HI  0.9f
+#define TAPE_WOW_MS     8.0f
+#define TAPE_FLUT_LO_HZ 3.0f
+#define TAPE_FLUT_HI_HZ 14.0f
+#define TAPE_FLUT_MS    2.0f       /* the noise before its band; about 0.3 ms after */
+#define TAPE_DRIFT_MS   2.0f
+#define TAPE_ROOM       (260 * REVERB_RATE_MULT)
+static float tape_speed = 1.0f;
+static float tape_ph, tape_hz = 0.6f, tape_amp = 0.75f, tape_hi, tape_hi2, tape_lo;
+static float tape_dph, tape_drate = 0.3f, tape_from, tape_to, tape_pos;
+
+static void tape_step(void)
+{
+    const float dt = (float)REVERB_BLOCK / (float)REVERB_FS_HZ;
+    const float a = pitch_random < 0.0f ? pitch_random * pitch_random : 0.0f;
+    if (a == 0.0f && tape_depth < 1e-4f) { tape_depth = 0.0f; tape_speed = 1.0f; return; }
+    tape_depth += 0.01f * (a - tape_depth);            /* ~70 ms */
+    tape_ph += tape_hz * dt;
+    if (tape_ph >= 1.0f) {
+        tape_ph -= 1.0f;
+        tape_hz = TAPE_WOW_HZ_LO + (TAPE_WOW_HZ_HI - TAPE_WOW_HZ_LO) * grain_rand();
+        tape_amp = 0.5f + 0.5f * grain_rand();
+    }
+    const float chi = 1.0f - expf(-TWO_PI_F * TAPE_FLUT_HI_HZ * dt);
+    tape_hi  += chi * (2.0f * grain_rand() - 1.0f - tape_hi);
+    tape_hi2 += chi * (tape_hi - tape_hi2);
+    tape_lo  += (1.0f - expf(-TWO_PI_F * TAPE_FLUT_LO_HZ * dt)) * (tape_hi2 - tape_lo);
+    tape_dph += tape_drate * dt;
+    if (tape_dph >= 1.0f) {
+        tape_dph -= 1.0f;
+        tape_from = tape_to;
+        tape_to = 2.0f * grain_rand() - 1.0f;
+        tape_drate = 1.0f / (1.5f + 3.5f * grain_rand());
+    }
+    const float ds = tape_dph * tape_dph * (3.0f - 2.0f * tape_dph);
+    const float pos = TAPE_WOW_MS * tape_amp * sinf(TWO_PI_F * tape_ph) + TAPE_FLUT_MS * (tape_hi2 - tape_lo) +
+                      TAPE_DRIFT_MS * (tape_from + (tape_to - tape_from) * ds);
+    float v = tape_depth * 0.001f * (pos - tape_pos) / dt;
+    tape_pos = pos;
+    if (v > 0.09f) v = 0.09f; else if (v < -0.09f) v = -0.09f;
+    tape_speed = 1.0f - v;
+}
+
 /* Starts a grain that is due since behind_s ago, shifted with the given
  * chance; scatter, 0..1, is how far over the tape and the stereo field. */
 static void feed_grain_start(float len_s, float behind_s, float shifted, float scatter)
@@ -4722,12 +4781,13 @@ static void feed_grain_start(float len_s, float behind_s, float shifted, float s
     h->phase = phase;
     h->dphase = (float)REVERB_BLOCK / len;
     if (grain_rand() < shifted)
-        h->speed = powf(2.0f, (1.0f / 12.0f) * random_around(pitch_semis_target, pitch_random,
-                                                             PITCH_SEMIS_MAX, -PITCH_SEMIS_MAX, PITCH_SEMIS_MAX));
+        h->base = powf(2.0f, (1.0f / 12.0f) * random_around(pitch_semis_target, pitch_random > 0.0f ? pitch_random : 0.0f,
+                                                            PITCH_SEMIS_MAX, -PITCH_SEMIS_MAX, PITCH_SEMIS_MAX));
+    if (h->base > 0.0f) h->speed = h->base * tape_speed;
     else
         h->speed = 1.0f;
     const int back = reverse_request;
-    if (back) h->speed = -h->speed;
+    if (back) { h->speed = -h->speed; h->base = -h->base; }
     float d = (float)FEED_NEAR + 0.03f * (float)REVERB_FS_HZ * grain_rand();
     float total = 0.0f;
     int n = 0;
@@ -4743,7 +4803,8 @@ static void feed_grain_start(float len_s, float behind_s, float shifted, float s
     reach = reach < 0.0f ? 0.0f : reach > 1.0f ? 1.0f : reach;
     d += loop_clean_morph * reach * (float)FEED_REACH * grain_rand();
     /* Room for its travel, as far as there is any. */
-    const float travel = (h->speed - 1.0f) * len, near = (float)(FEED_NEAR + 4), far = (float)FEED_REACH;
+    const float travel = (h->speed - 1.0f) * len, near = (float)(FEED_NEAR + 4) +
+                (h->base != 0.0f ? tape_depth * (float)TAPE_ROOM * (len < 0.4f * (float)REVERB_FS_HZ ? len / (0.4f * (float)REVERB_FS_HZ) : 1.0f) : 0.0f), far = (float)FEED_REACH;
     if (d < near + travel) d = near + travel;
     if (d > far + travel) d = far + travel;
     if (d > far) d = far;
@@ -4782,6 +4843,7 @@ static void feed_heads_run(void)
     float st = pitch_semis_target + pitch_wander;
     if (st > PITCH_SEMIS_MAX) st = PITCH_SEMIS_MAX; else if (st < -PITCH_SEMIS_MAX) st = -PITCH_SEMIS_MAX;
     feed_semis_run += PITCH_ALPHA * (st - feed_semis_run);
+    tape_step();
 
     const float m = grain_mix_morph, p = pitch_share_morph;
     const float e_plain = (1.0f - m) * (1.0f - p), e_shift = p * (1.0f - m);
@@ -4799,7 +4861,7 @@ static void feed_heads_run(void)
 
     if (shift > 0.0f || feed_steady.amp > 0.0f) {
         FeedHead *h = &feed_steady;
-        const float v = powf(2.0f, feed_semis_run * (1.0f / 12.0f));
+        const float v = powf(2.0f, feed_semis_run * (1.0f / 12.0f)) * tape_speed;
         int back = h->speed < 0.0f;
         if (back != reverse_request && h->xleft == 0) {
             /* Turns round, over a crossfade from the old way. */
@@ -4845,6 +4907,7 @@ static void feed_heads_run(void)
     for (int g = 0; g < feed_grain_count; g++) {
         FeedHead *h = &feed_grain[g];
         h->phase += h->dphase;
+        if (h->base != 0.0f) h->speed = h->base * tape_speed;
         feed_head_place(h, FEED_REACH);
         feed_head_run(h, h->phase < 1.0f ? feed_grain_gain * sinf(PI_F * h->phase) : 0.0f, out_l, out_r);
         if (h->phase < 1.0f) {

@@ -31,11 +31,14 @@
 //   scales the CV and counter-clockwise lets the CV set an amount of random
 //   modulation; with it unpatched the knob is an attenurandomizer, a random
 //   voltage in the CV's place, on the same parameter, deeper either side of
-//   noon. For TIME and SHAPE, and PITCH in the steady reverb, it is a random
-//   walk, fast clockwise and slow counter-clockwise. For SIZE and PITCH in
-//   grains (DENSITY below 3 o'clock) each grain draws its own as it starts:
-//   clockwise evenly spread, counter-clockwise mostly small with a few large.
-//   PITCH's, like the knob and its CV, moves only what REVERB shifts.
+//   noon. For TIME and SHAPE it is a random walk, fast clockwise and slow
+//   counter-clockwise. For SIZE each grain (DENSITY below 3 o'clock) draws its
+//   own as it starts: clockwise evenly spread, counter-clockwise mostly small
+//   with a few large. For PITCH, clockwise each grain draws its own and the
+//   steady reverb takes a random walk; counter-clockwise it is a tape
+//   machine's wow and flutter, bending grains and steady reverb together as
+//   they play, up to about a semitone. PITCH's, like the knob and its CV,
+//   moves only what REVERB shifts.
 //   Patching is sensed by Beads' normalization probe.
 //   DENSITY knob        Density macro (+ DENSITY CV). Down from fully
 //                       clockwise (the full set, the DLD's sound) to 3
@@ -406,7 +409,9 @@ void Process(
   const float pitch_random = SplitRandom(&p, 12.0f);
   pitch_target = p.base;
   pitch_random_target = pitch_random;
-  pitch_wander_target = pitch_random * 12.0f * pitch_walk.value(pitch_random, size);
+  // Below 0 it is wow and flutter, which the reverb makes itself.
+  pitch_wander_target = pitch_random > 0.0f
+      ? pitch_random * 12.0f * pitch_walk.value(pitch_random, size) : 0.0f;
 
   // As on Beads, an unpatched DENSITY input is ignored (it carries the probe).
   float density = cv_reader.pot(POTS_ADC_CHANNEL_DENSITY);
