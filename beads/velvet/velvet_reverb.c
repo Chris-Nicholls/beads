@@ -931,9 +931,16 @@ static float width_target = 1.0f, width_morph = 1.0f;   /* x REVERB_STEREO_WIDTH
  * of the grains alike. velvet_reverb_set_pitch_random adds, for grains only:
  *   - a chance that a grain which the mix leaves unshifted is shifted after
  *     all. Steady heads take no notice, so the dense reverb has none of it;
- *   - a spread, semitones either way at random on each shifted grain. A steady
+ *   - a spread, semitones either way at random around each grain's own pitch,
+ *     shifted or not, drawn evenly from what of that lies within ±12. A steady
  *     head has one pitch, so a spread turns the shifted ones into grains at
- *     any Density, GRAIN_OVERLAP_MAX of them where Density has none. */
+ *     any Density, GRAIN_OVERLAP_MAX of them where Density has none.
+ * The tape always runs forwards, and a head may play it backwards (its speed
+ * is then negative): it falls behind the write point by 1 + the speed, and
+ * jumps back near it before it runs out of tape. A grain keeps the direction
+ * it starts with: velvet_reverb_set_reverse's, or the other one by
+ * velvet_reverb_set_reverse_chance. The 1x steady head is the feed itself, so
+ * its reverse is the sustain loop's (see do_predelay). */
 #define GRAIN_U          DENSITY_BUILD_U
 #define GRAIN_FADE_U     0.15f
 #define GRAIN_FOLD_U     (GRAIN_U - GRAIN_FADE_U)   /* 1:30 */
@@ -974,7 +981,7 @@ typedef struct {
  * it is crossfading from. */
 typedef struct {
     int32_t di, xdi;
-    float df, xdf, speed;
+    float df, xdf, speed, xspeed;     /* speed < 0: backwards */
     int32_t xleft;                    /* crossfade samples left */
     float corr;                       /* how well the two reads match, 0..1 */
     float phase, dphase;              /* through its window, and that a block (0: steady) */
@@ -3783,16 +3790,25 @@ void velvet_reverb_set_freeze(int on)
  * often (see "Reverse heads" below), and the feed crossfades from the
  * lines' forward reads to them over FREEZE_FADE_SAMPLES. The loop itself keeps
  * recirculating forwards, so its tail is unchanged and release goes straight
- * back to it. The feed's heads read the
- * reversed feed forwards, so shifted sound and grains come out backwards. Like freeze, reverse takes the feed at least
+ * back to it. This is the unshifted steady reverb's reverse only: grains and
+ * the shifted head read the tape, which takes the feed forwards (feed_src),
+ * and turn round themselves. Like freeze, reverse takes the feed at least
  * FREEZE_MIX_MIN from the lines. */
 static volatile uint8_t reverse_request = 0;
+static volatile float reverse_chance = 0.0f;     /* that a grain goes the other way */
+static float feed_fwd[REVERB_BLOCK], feed_fwd_r[REVERB_BLOCK];
+static const float *feed_src = predelay_out, *feed_src_r = predelay_out_r;   /* what the tape takes */
 static float reverse_amt = 0.0f;
 static float pd_rev   [REVERB_BLOCK] CCM_ATTR;   /* reverse amount per sample, 0..1 */
 
 void velvet_reverb_set_reverse(int on)
 {
     reverse_request = on ? 1u : 0u;
+}
+
+void velvet_reverb_set_reverse_chance(float chance)
+{
+    reverse_chance = chance < 0.0f ? 0.0f : chance > 1.0f ? 1.0f : chance;
 }
 static uint32_t pd_wb_idx = 0;          /* ring index of the pending line-B write-back */
 static uint8_t  pd_wb_pending = 0;
@@ -4253,7 +4269,10 @@ static void do_predelay(void)
     if (timeB > (float)PRE_DELAY_MAX_SAMPLES) timeB = (float)PRE_DELAY_MAX_SAMPLES;
     /* The lines' stretch at low Density (LOOP_STRETCH_MAX), held while frozen
      * or reversed. */
-    const int held = freeze_request || freeze_amt > 0.0f || reverse_request || reverse_amt > 0.0f;
+    /* All grains: nothing plays the reversed loop, so its heads can rest. */
+    const int rev_on = reverse_request && grain_mix_morph < 1.0f;
+    const int held = freeze_request || freeze_amt > 0.0f || rev_on || reverse_amt > 0.0f;
+    feed_src = predelay_out; feed_src_r = predelay_out_r;
     if (!held) loop_stretch_run = loop_stretch;
     timeA *= loop_stretch_run;
     timeB *= loop_stretch_run;
@@ -4334,7 +4353,7 @@ static void do_predelay(void)
     const uint32_t widx = w0 & PRE_DELAY_LINE_MASK;   /* this block's write position */
 
     if (fb <= 0.0f && !freeze_request && freeze_amt == 0.0f &&
-        !reverse_request && reverse_amt == 0.0f) {
+        !rev_on && reverse_amt == 0.0f) {
         /* Bypass: dry input straight to the cascade (loop off). The lines
          * still take the input, which is exactly what the loop would write
          * with no feedback, so freeze and reverse find fresh audio. */
@@ -4364,7 +4383,6 @@ static void do_predelay(void)
      * the modulation as it stands at the block start. The right channel's
      * heads run alongside the left's, in step (same loop), on its own
      * lines. */
-    const int rev_on = reverse_request;
     float fa = pre_mod_phase_a; if (fa > PI_F) fa -= TWO_PI_F;
     float fb_ = pre_mod_phase_b; if (fb_ > PI_F) fb_ -= TWO_PI_F;
     const float loopA = timeA + modDepth * (1.0f + fast_sin_pi(fa));
@@ -4467,6 +4485,14 @@ static void do_predelay(void)
            LOOP_DRIFT * (loop_lfo[1] - loop_lfo[0]), predelay_out);
     pd_mix(&pm, pd_px_r, in_blk_r, pd_node_a_r, pd_node_b_r, rev_out_a_r, rev_out_b_r,
            LOOP_DRIFT * (loop_lfo[3] - loop_lfo[2]), predelay_out_r);
+    if (rev_run) {
+        pm.rev_run = 0;
+        pd_mix(&pm, pd_px, in_blk, pd_node_a, pd_node_b, rev_out_a, rev_out_b,
+               LOOP_DRIFT * (loop_lfo[1] - loop_lfo[0]), feed_fwd);
+        pd_mix(&pm, pd_px_r, in_blk_r, pd_node_a_r, pd_node_b_r, rev_out_a_r, rev_out_b_r,
+               LOOP_DRIFT * (loop_lfo[3] - loop_lfo[2]), feed_fwd_r);
+        feed_src = feed_fwd; feed_src_r = feed_fwd_r;
+    }
     predelay_wh += REVERB_BLOCK;
     if (predelay_wh >= REVERB_IDX_WRAP) predelay_wh -= REVERB_IDX_WRAP;
 }
@@ -4568,7 +4594,7 @@ static void feed_head_place(FeedHead *h, int32_t reach)
     const int32_t back = h->di < FEED_SEEK_ROOM ? FEED_SEEK_ROOM - h->di : 0;
     int32_t lo = slip < 0.0f ? h->di + FEED_JUMP - FEED_SEEK / 2 : FEED_NEAR + FEED_SEEK_ROOM;
     if (lo > FEED_REACH - FEED_SEEK) lo = FEED_REACH - FEED_SEEK;
-    h->xdi = h->di; h->xdf = h->df; h->xleft = FEED_XFADE;
+    h->xdi = h->di; h->xdf = h->df; h->xspeed = h->speed; h->xleft = FEED_XFADE;
     h->di = feed_seek(h->di + back, lo + back, &h->corr) - back;
 }
 
@@ -4607,6 +4633,20 @@ REVERB_CONV_FN static void feed_read(int32_t di, float df, float speed, float *o
     }
 }
 
+/* The same either way: a block played backwards is the one that ends where it
+ * starts, played forwards and turned round. */
+static void feed_read_dir(int32_t di, float df, float speed, float *l, float *r)
+{
+    if (speed >= 0.0f) { feed_read(di, df, speed, l, r); return; }
+    df -= speed * (float)(REVERB_BLOCK - 1);
+    const int32_t w = (int32_t)df;
+    feed_read(di + w, df - (float)w, -speed, l, r);
+    for (int i = 0, j = REVERB_BLOCK - 1; i < j; i++, j--) {
+        float t = l[i]; l[i] = l[j]; l[j] = t;
+        t = r[i]; r[i] = r[j]; r[j] = t;
+    }
+}
+
 static void feed_delay_step(int32_t *di, float *df, float slip)
 {
     *df += slip * (float)REVERB_BLOCK;
@@ -4621,10 +4661,10 @@ static void feed_head_run(FeedHead *h, float amp, float *out_l, float *out_r)
 {
     float l[REVERB_BLOCK], r[REVERB_BLOCK];
     const float slip = 1.0f - h->speed;
-    feed_read(h->di, h->df, h->speed, l, r);
+    feed_read_dir(h->di, h->df, h->speed, l, r);
     if (h->xleft > 0) {
         float xl[REVERB_BLOCK], xr[REVERB_BLOCK];
-        feed_read(h->xdi, h->xdf, h->speed, xl, xr);
+        feed_read_dir(h->xdi, h->xdf, h->xspeed, xl, xr);
         for (int n = 0; n < REVERB_BLOCK; n++) {
             float u = 1.0f;
             if (h->xleft > 0) {
@@ -4637,7 +4677,7 @@ static void feed_head_run(FeedHead *h, float amp, float *out_l, float *out_r)
             l[n] = k * (u * l[n] + v * xl[n]);
             r[n] = k * (u * r[n] + v * xr[n]);
         }
-        feed_delay_step(&h->xdi, &h->xdf, slip);
+        feed_delay_step(&h->xdi, &h->xdf, 1.0f - h->xspeed);
     }
     if (h->dull) {
         Biquad fl = h->sl, fr = h->sr;
@@ -4669,12 +4709,18 @@ static void feed_grain_start(float behind_s, float shifted, float scatter)
     memset(h, 0, sizeof *h);
     h->phase = phase;
     h->dphase = (float)REVERB_BLOCK / len;
-    h->speed = 1.0f;
-    if (grain_rand() < shifted) {
-        float st = pitch_semis_target + pitch_spread_target * (2.0f * grain_rand() - 1.0f);
-        if (st > PITCH_SEMIS_MAX) st = PITCH_SEMIS_MAX; else if (st < -PITCH_SEMIS_MAX) st = -PITCH_SEMIS_MAX;
-        h->speed = powf(2.0f, st * (1.0f / 12.0f));
+    float st = grain_rand() < shifted ? pitch_semis_target : 0.0f;
+    const float spread = pitch_spread_target;
+    if (spread > 0.0f) {
+        const float lo = st - spread > -PITCH_SEMIS_MAX ? st - spread : -PITCH_SEMIS_MAX;
+        const float hi = st + spread <  PITCH_SEMIS_MAX ? st + spread :  PITCH_SEMIS_MAX;
+        st = lo + (hi - lo) * grain_rand();
     }
+    h->speed = st != 0.0f ? powf(2.0f, st * (1.0f / 12.0f)) : 1.0f;
+    const float chance = reverse_chance;
+    int back = reverse_request;
+    if (chance > 0.0f && grain_rand() < chance) back = !back;
+    if (back) h->speed = -h->speed;
     float d = (float)FEED_NEAR + 0.03f * (float)REVERB_FS_HZ * grain_rand();
     float total = 0.0f;
     int n = 0;
@@ -4724,8 +4770,8 @@ static void feed_heads_run(void)
     const float scale = 32768.0f * REVERB_HEADROOM, unscale = 1.0f / scale;
     const uint32_t at = feed_wr & FEED_TAPE_MASK;      /* the tape is whole blocks */
     for (int n = 0; n < REVERB_BLOCK; n++) {
-        feed_l[at + (uint32_t)n] = clamp_f_to_int16(predelay_out[n] * scale);
-        feed_r[at + (uint32_t)n] = clamp_f_to_int16(predelay_out_r[n] * scale);
+        feed_l[at + (uint32_t)n] = clamp_f_to_int16(feed_src[n] * scale);
+        feed_r[at + (uint32_t)n] = clamp_f_to_int16(feed_src_r[n] * scale);
     }
     /* Half a semitone of spread is enough to go all the way to grains. */
     float s = 2.0f * pitch_spread_target;
@@ -4749,8 +4795,19 @@ static void feed_heads_run(void)
     for (int n = 0; n < REVERB_BLOCK; n++) out_l[n] = out_r[n] = 0.0f;
 
     if (shift > 0.0f || feed_steady.amp > 0.0f) {
-        feed_steady.speed = powf(2.0f, feed_semis_run * (1.0f / 12.0f));
-        feed_head_place(&feed_steady, FEED_JUMP + FEED_SEEK_ROOM);
+        FeedHead *h = &feed_steady;
+        const float v = powf(2.0f, feed_semis_run * (1.0f / 12.0f));
+        int back = h->speed < 0.0f;
+        if (back != reverse_request && h->xleft == 0) {
+            /* Turns round, over a crossfade from the old way. */
+            back = !back;
+            h->xdi = h->di; h->xdf = h->df; h->xspeed = h->speed; h->corr = 0.0f;
+            h->xleft = FEED_XFADE;
+            h->di = back ? FEED_NEAR + FEED_SEEK_ROOM : FEED_JUMP / 2;
+        }
+        h->speed = back ? -v : v;
+        if ((h->xspeed < 0.0f) == back) h->xspeed = h->speed;
+        feed_head_place(h, back ? FEED_REACH : FEED_JUMP + FEED_SEEK_ROOM);
         feed_head_run(&feed_steady, shift, out_l, out_r);
     }
 

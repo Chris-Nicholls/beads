@@ -31,12 +31,16 @@
 //   scales the CV and counter-clockwise lets the CV set an amount of random
 //   modulation; with it unpatched the knob is an attenurandomizer, a random
 //   walk whose depth grows either side of noon, fast clockwise and slow
-//   counter-clockwise. PITCH's, unpatched, is for the grains
-//   instead (DENSITY below 3 o'clock): counter-clockwise spreads the shifted
-//   ones over up to 12 semitones either way, each its own pitch (this makes
-//   grains of the shifted sound at any DENSITY); clockwise sets the chance
-//   that a grain takes PITCH's interval, none at noon to all of them fully
-//   clockwise, over and above the share REVERB shifts.
+//   counter-clockwise. Two of them, unpatched, act on each grain instead
+//   (DENSITY below 3 o'clock):
+//     PITCH's   Counter-clockwise spreads the grains' pitches, up to 12
+//               semitones either way of where each would be (at any DENSITY
+//               it makes grains of what REVERB shifts); clockwise sets the
+//               chance that a grain takes PITCH's interval, none at noon to
+//               all of them fully clockwise, over and above REVERB's share.
+//     SIZE's    Clockwise sets the chance that a grain plays backwards, none
+//               at noon to all of them fully clockwise (forwards, while SEED
+//               reverses). Counter-clockwise is the slow walk, of the length.
 //   Patching is sensed by Beads' normalization probe.
 //   DENSITY knob        Density macro (+ DENSITY CV). Down from fully
 //                       clockwise (the full set, the DLD's sound) to 3
@@ -56,7 +60,7 @@
 //                       thin to one tap so each grain is crisp. The sustain
 //                       loop's repeats fade out of what the grains read from
 //                       noon to 10 o'clock, so a lone grain replays the input
-//                       cleanly; freeze and reverse still play the loop. The loop's
+//                       cleanly; freeze still plays the loop. The loop's
 //                       two lines stop blurring into each other (none by 10
 //                       o'clock) and the stereo width narrows. The knob's
 //                       law is in
@@ -79,9 +83,12 @@
 //                       reverb's taps. The button
 //                       latches; the gate freezes while high. The button
 //                       lights while frozen.
-//   SEED button/gate    Reverse: the sustain loop is read backwards into the
-//                       reverb. The button latches; the gate reverses while
-//                       high. The button lights while reversed.
+//   SEED button/gate    Reverse. The steady reverb plays its sustain loop
+//                       backwards; each grain keeps the direction it starts
+//                       with, so a gate reverses the grains that start while
+//                       it is high. The button latches, and lights while
+//                       reversed. A grain has 0.6 s of tape to go back over,
+//                       so one longer than about 0.3 s jumps on the way.
 //   QUALITY button      Picks what the FEEDBACK knob sets: the reverb's
 //                       modulation, then the wet-signal effects sample-rate
 //                       reduction, tape saturation and flutter, in turn.
@@ -190,6 +197,7 @@ volatile float pitch_target = 0.0f;
 volatile float pitch_mix_target = 0.0f;
 volatile float pitch_spread_target = 0.0f;
 volatile float pitch_chance_target = 0.0f;
+volatile float reverse_chance_target = 0.0f;
 volatile bool freeze_latched = false;
 volatile bool frozen = false;
 volatile bool reverse_latched = false;
@@ -317,6 +325,12 @@ static inline int16_t SaturateInt16(float x) {
   return static_cast<int16_t>(x);
 }
 
+// An attenurandomizer's clockwise half as a chance, 0 to 1, with a little room
+// at noon so that a knob left there gives none.
+static inline float AboveNoon(float a) {
+  return std::max(std::min((a - 0.03f) * (1.0f / 0.95f), 1.0f), 0.0f);
+}
+
 // The random walks behind the attenurandomizers, one per parameter, at the
 // rate Beads' own (its pitch modulation) uses.
 RandomWalkModulation time_walk, size_walk, shape_walk, pitch_walk;
@@ -367,6 +381,10 @@ void Process(
   p.attenuverter = cv_reader.pot(POTS_ADC_CHANNEL_SIZE_AMOUNT);
   p.has_cv = !nd.normalized(NORMALIZATION_DETECTOR_CHANNEL_SIZE_CV);
   p.cv = cv_reader.cv(CV_ADC_CHANNEL_SIZE);
+  // Unpatched and clockwise it is the chance that a grain is reversed.
+  const float reverse_chance = p.has_cv ? 0.0f : AboveNoon(p.attenuverter);
+  if (!p.has_cv && p.attenuverter > 0.0f) p.attenuverter = 0.0f;
+  reverse_chance_target = reverse_chance;
   grain_size_target = p.value(&size_walk, size, 1.0f, true);
 
   p.base = cv_reader.pot(POTS_ADC_CHANNEL_SHAPE);
@@ -384,13 +402,13 @@ void Process(
   p.has_cv = !nd.normalized(NORMALIZATION_DETECTOR_CHANNEL_PITCH_CV);
   p.cv = cv_reader.cv(CV_ADC_CHANNEL_PITCH);
   // Unpatched, the attenurandomizer sets the grains' own randomness: counter-
-  // clockwise a spread of pitches (cubed, so a gentle detune at first),
+  // clockwise a spread of all their pitches (cubed, so a gentle detune at first),
   // clockwise the chance that a grain takes PITCH's interval, on top of the
   // share REVERB shifts.
   const float a = p.has_cv ? 0.0f : p.attenuverter;
   pitch_target = p.has_cv ? p.value(&pitch_walk, size, 12.0f, false) : p.base;
   pitch_spread_target = a < 0.0f ? -12.0f * a * a * a : 0.0f;
-  pitch_chance_target = a > 0.0f ? a : 0.0f;
+  pitch_chance_target = AboveNoon(a);
 
   // As on Beads, an unpatched DENSITY input is ignored (it carries the probe).
   float density = cv_reader.pot(POTS_ADC_CHANNEL_DENSITY);
@@ -592,6 +610,7 @@ int main(void) {
     velvet_reverb_set_pitch_random(pitch_spread_target, pitch_chance_target);
     velvet_reverb_set_freeze(frozen);
     velvet_reverb_set_reverse(reversed);
+    velvet_reverb_set_reverse_chance(reverse_chance_target);
     UpdateMix();
     PollAndMeasure();
   }
