@@ -322,14 +322,14 @@ void velvet_reverb_set_grain_random(float amount);
  * the steady reverb glides with a ~5 ms time constant, and the grains that
  * start next take it. set_pitch_mix sets the shifted share, 0 = none, 0.5 =
  * equal, 1 = shifted only. set_pitch_random is a random voltage on the pitch:
- * amount 0..1, as set_grain_random's, for each shifted grain, reaching up to 12
- * semitones either way within ±12; wander, in semitones, is what the steady
- * reverb's has got to, for the caller to move. Amount 0..-1 is a tape
- * machine's wow and flutter on all that is shifted, grains as they play. set_octave is the DLD's switch: ±1 = an octave at the equal
+ * amount 0..1 moves each shifted grain, and the steady reverb every second or
+ * so, by an interval: octaves, then also a fifth up, then a fourth down, from
+ * one third and two thirds. Amount 0..-1 is a tape machine's wow and flutter
+ * on all that is shifted, grains as they play. set_octave is the DLD's switch: ±1 = an octave at the equal
  * blend, 0 = off. */
 void velvet_reverb_set_pitch(float semitones);
 void velvet_reverb_set_pitch_mix(float mix);
-void velvet_reverb_set_pitch_random(float amount, float wander);
+void velvet_reverb_set_pitch_random(float amount);
 void velvet_reverb_set_octave(int8_t octave);
 /* Freeze: the sustain loop holds what it has, taking no new input and not
  * decaying, while the cascade keeps reverberating it. Ramps over ~20 ms. */

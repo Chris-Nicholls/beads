@@ -34,11 +34,14 @@
 //   noon. For TIME and SHAPE it is a random walk, fast clockwise and slow
 //   counter-clockwise. For SIZE each grain (DENSITY below 3 o'clock) draws its
 //   own as it starts: clockwise evenly spread, counter-clockwise mostly small
-//   with a few large. For PITCH, clockwise each grain draws its own and the
-//   steady reverb takes a random walk; counter-clockwise it is a tape
-//   machine's wow and flutter, bending grains and steady reverb together as
-//   they play, up to about a semitone. PITCH's, like the knob and its CV,
-//   moves only what REVERB shifts.
+//   with a few large. For PITCH, clockwise it is locked to intervals from the
+//   knob's pitch: each grain draws one as it starts, and the steady reverb
+//   every second or so. Octaves either way come in first, from a third of the
+//   way round also a fifth up, and from two thirds a fourth down (those that
+//   would pass 12 semitones sit out). Counter-clockwise it is a tape machine's
+//   wow and flutter, bending grains and steady reverb together as they play,
+//   up to about a semitone. PITCH's, like the knob and its CV, moves only what
+//   REVERB shifts.
 //   Patching is sensed by Beads' normalization probe.
 //   DENSITY knob        Density macro (+ DENSITY CV). Down from fully
 //                       clockwise (the full set, the DLD's sound) to 3
@@ -194,7 +197,6 @@ volatile float density_target = 1.0f;
 volatile float pitch_target = 0.0f;
 volatile float pitch_mix_target = 0.0f;
 volatile float pitch_random_target = 0.0f;
-volatile float pitch_wander_target = 0.0f;
 volatile float grain_random_target = 0.0f;
 volatile bool freeze_latched = false;
 volatile bool frozen = false;
@@ -341,7 +343,7 @@ static inline float SplitRandom(RandomizedParameter* p, float range) {
 
 // The random walks behind the attenurandomizers, one per parameter, at the
 // rate Beads' own (its pitch modulation) uses.
-RandomWalkModulation time_walk, shape_walk, pitch_walk;
+RandomWalkModulation time_walk, shape_walk;
 const float kWalkFrequency = 0.2f / float(kSampleRate);
 
 // The normalization probe is audible on unpatched audio inputs, and the
@@ -406,12 +408,8 @@ void Process(
   p.attenuverter = cv_reader.pot(POTS_ADC_CHANNEL_PITCH_AMOUNT);
   p.has_cv = !nd.normalized(NORMALIZATION_DETECTOR_CHANNEL_PITCH_CV);
   p.cv = cv_reader.cv(CV_ADC_CHANNEL_PITCH);
-  const float pitch_random = SplitRandom(&p, 12.0f);
+  pitch_random_target = SplitRandom(&p, 12.0f);
   pitch_target = p.base;
-  pitch_random_target = pitch_random;
-  // Below 0 it is wow and flutter, which the reverb makes itself.
-  pitch_wander_target = pitch_random > 0.0f
-      ? pitch_random * 12.0f * pitch_walk.value(pitch_random, size) : 0.0f;
 
   // As on Beads, an unpatched DENSITY input is ignored (it carries the probe).
   float density = cv_reader.pot(POTS_ADC_CHANNEL_DENSITY);
@@ -541,7 +539,6 @@ void Init() {
   normalization_detector.Init(2);
   time_walk.Init(kWalkFrequency);
   shape_walk.Init(kWalkFrequency);
-  pitch_walk.Init(kWalkFrequency);
 
   wet_fx_init(float(kSampleRate));
   velvet_reverb_init();
@@ -610,7 +607,7 @@ int main(void) {
     velvet_reverb_apply_density_macro(density_target);
     velvet_reverb_set_pitch(pitch_target);
     velvet_reverb_set_pitch_mix(pitch_mix_target);
-    velvet_reverb_set_pitch_random(pitch_random_target, pitch_wander_target);
+    velvet_reverb_set_pitch_random(pitch_random_target);
     velvet_reverb_set_freeze(frozen);
     velvet_reverb_set_reverse(reversed);
     UpdateMix();

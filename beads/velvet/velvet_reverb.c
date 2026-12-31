@@ -930,8 +930,9 @@ static float width_target = 1.0f, width_morph = 1.0f;   /* x REVERB_STEREO_WIDTH
  * velvet_reverb_set_pitch_mix sets the shifted share, of the steady heads and
  * of the grains alike. velvet_reverb_set_pitch_random and _set_grain_random
  * are random voltages added to PITCH and SIZE, a fresh one for each grain
- * (random_around). The steady head has no grains to draw them for, so its
- * pitch wanders instead, as smooth as ever. Below 0 PITCH's is a tape
+ * (random_around). PITCH's is locked to intervals (random_interval): octaves,
+ * then a fifth up, then a fourth down as it grows. The steady head draws a new
+ * one every STEP_S_LO..HI and glides there. Below 0 PITCH's is a tape
  * machine's wow and flutter: one transport (tape_step) bends every shifted
  * head as it plays, grains and steady alike, in step. A grain is followed by a gap in
  * proportion to its own length, so mixed lengths keep Density's overlap.
@@ -999,6 +1000,7 @@ static uint8_t feed_sought;           /* a jump has been searched for this block
 static float feed_plain_run;          /* the 1x steady head's gain, as the last block ended */
 static float feed_grain_gain;         /* a grain's peak, smoothed */
 static float tape_depth = 0.0f;        /* wow and flutter's, 0..1, gliding (tape_step) */
+static float feed_step, feed_step_s;   /* its interval from PITCH, and how long it keeps it */
 static float feed_semis_run;          /* the shifted steady head's pitch, gliding */
 /* The shifted share of the energy (set_pitch_mix), and what grains draw their
  * places by. */
@@ -1137,8 +1139,7 @@ static float fb_hs_hz_morph = 2000.0f;
 #define PITCH_SEMIS_MAX  12.0f
 static volatile float pitch_semis_target  = 0.0f;
 static volatile float pitch_mix_target    = 0.0f;
-static volatile float pitch_random = 0.0f;           /* 0..1 the grains', see random_around; below 0 tape_step's depth */
-static volatile float pitch_wander = 0.0f;           /* the steady head's, semitones */
+static volatile float pitch_random = 0.0f;           /* 0..1, see random_interval; below 0 tape_step's depth */
 
 /* ==== Pre-delay sustain engine state ====
  * Two float feedback delay lines in SDRAM (see velvet_reverb.h). Shared loop
@@ -4080,10 +4081,9 @@ void velvet_reverb_set_pitch_mix(float mix)
     pitch_mix_target = mix;
 }
 
-void velvet_reverb_set_pitch_random(float amount, float wander)
+void velvet_reverb_set_pitch_random(float amount)
 {
     pitch_random = amount < -1.0f ? -1.0f : amount > 1.0f ? 1.0f : amount;
-    pitch_wander = wander;
 }
 
 /* The DLD's octave switch: an octave either way at the equal blend, or off. */
@@ -4702,19 +4702,43 @@ static void feed_head_run(FeedHead *h, float amp, float *out_l, float *out_r)
     feed_delay_step(&h->di, &h->df, slip);
 }
 
-/* A knob at v, given a random voltage: amount, -1..1, is how much of span it
+/* A knob at v, 0..1, given a random voltage: amount, -1..1, is how far it
  * reaches either way. As on Beads, clockwise (above 0) spreads it evenly, and
  * counter-clockwise keeps most near v with a few far out. What would fall
- * outside lo..hi is drawn inside instead, not piled up at its end. */
-static float random_around(float v, float amount, float span, float lo, float hi)
+ * outside the knob's range is drawn inside instead, not piled up at its end. */
+static float random_around(float v, float amount)
 {
-    if (amount == 0.0f) return v;
     float reach = amount > 0.0f ? amount : -3.0f * amount * grain_rand();
     if (reach > 1.0f) reach = 1.0f;
-    reach *= span;
-    if (lo < v - reach) lo = v - reach;
-    if (hi > v + reach) hi = v + reach;
+    const float lo = v > reach ? v - reach : 0.0f, hi = v + reach < 1.0f ? v + reach : 1.0f;
     return lo + (hi - lo) * grain_rand();
+}
+
+/* A random voltage on PITCH, at st semitones: one of the intervals below, so
+ * whatever is drawn is in tune with the rest. PITCH as it is always has a
+ * weight of 1; the others come in over a third of amount (0..1) each, up to
+ * the same: the octaves, then the fifth up, then the fourth down (a fifth, an
+ * octave lower). Intervals that would leave the shifter's range sit out. */
+#define INTERVAL_SLACK 1.0f        /* semitones past the range, so a PITCH or a CV
+                                    * a little off a note keeps its octaves */
+#define STEP_S_LO  0.6f            /* how long the steady head keeps one */
+#define STEP_S_HI  2.0f
+static float random_interval(float st, float amount)
+{
+    static const float iv[4] = { 12.0f, -12.0f, 7.0f, -5.0f }, from[4] = { 0.0f, 0.0f, 1.0f, 2.0f };
+    if (amount <= 0.0f) return 0.0f;
+    float w[4], total = 1.0f;
+    for (int i = 0; i < 4; i++) {
+        w[i] = 3.0f * amount - from[i];
+        w[i] = w[i] < 0.0f || fabsf(st + iv[i]) > PITCH_SEMIS_MAX + INTERVAL_SLACK ? 0.0f : w[i] > 1.0f ? 1.0f : w[i];
+        total += w[i];
+    }
+    float u = grain_rand() * total - 1.0f;
+    for (int i = 0; i < 4 && u >= 0.0f; i++) {
+        if (u < w[i]) return iv[i];
+        u -= w[i];
+    }
+    return 0.0f;
 }
 
 /* ==== Wow and flutter ====
@@ -4781,8 +4805,7 @@ static void feed_grain_start(float len_s, float behind_s, float shifted, float s
     h->phase = phase;
     h->dphase = (float)REVERB_BLOCK / len;
     if (grain_rand() < shifted)
-        h->base = powf(2.0f, (1.0f / 12.0f) * random_around(pitch_semis_target, pitch_random > 0.0f ? pitch_random : 0.0f,
-                                                            PITCH_SEMIS_MAX, -PITCH_SEMIS_MAX, PITCH_SEMIS_MAX));
+        h->base = powf(2.0f, (1.0f / 12.0f) * (pitch_semis_target + random_interval(pitch_semis_target, pitch_random)));
     if (h->base > 0.0f) h->speed = h->base * tape_speed;
     else
         h->speed = 1.0f;
@@ -4840,8 +4863,17 @@ static void feed_heads_run(void)
         feed_l[at + (uint32_t)n] = clamp_f_to_int16(feed_src[n] * scale);
         feed_r[at + (uint32_t)n] = clamp_f_to_int16(feed_src_r[n] * scale);
     }
-    float st = pitch_semis_target + pitch_wander;
-    if (st > PITCH_SEMIS_MAX) st = PITCH_SEMIS_MAX; else if (st < -PITCH_SEMIS_MAX) st = -PITCH_SEMIS_MAX;
+    float st = pitch_semis_target;
+    if (pitch_random > 0.0f) {
+        feed_step_s -= (float)REVERB_BLOCK / (float)REVERB_FS_HZ;
+        if (feed_step_s <= 0.0f || fabsf(st + feed_step) > PITCH_SEMIS_MAX + INTERVAL_SLACK) {
+            feed_step = random_interval(st, pitch_random);
+            feed_step_s = STEP_S_LO + (STEP_S_HI - STEP_S_LO) * grain_rand();
+        }
+        st += feed_step;
+    } else {
+        feed_step = feed_step_s = 0.0f;
+    }
     feed_semis_run += PITCH_ALPHA * (st - feed_semis_run);
     tape_step();
 
@@ -4893,7 +4925,7 @@ static void feed_heads_run(void)
             const float amount = grain_random;
             if (amount != 0.0f) {
                 len_s = GRAIN_LEN_MIN_S * powf(GRAIN_LEN_MAX_S / GRAIN_LEN_MIN_S,
-                                               random_around(grain_size_u, amount, 1.0f, 0.0f, 1.0f));
+                                               random_around(grain_size_u, amount));
                 wait = len_s / grain_overlap;
                 wait = (wait < GRAIN_GAP_MAX_S ? wait : GRAIN_GAP_MAX_S) / gap;
             }
