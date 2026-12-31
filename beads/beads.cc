@@ -23,6 +23,9 @@
 //   SHAPE knob          Tone, full bright at noon. Counter-clockwise dulls the
 //                       whole reverb, its start included; clockwise it still
 //                       starts bright and its highs die away faster and faster
+//                       Only this knob sets how fast the highs die away: so
+//                       many dB a second at any TIME or DENSITY, grains
+//                       included (an older grain is duller)
 //   TIME, SIZE, SHAPE and PITCH each have an attenuverter and a CV input, which
 //   work as on Beads (RandomizedParameter): with the CV jack patched, clockwise
 //   scales the CV and counter-clockwise lets the CV set an amount of random

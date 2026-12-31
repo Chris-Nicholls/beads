@@ -328,8 +328,10 @@ float reverb_tilt_hz = 930.0f;
  *     loses 20*log10(feedback) dB per trip in the mids; for its highs to ring
  *     r times as long they must lose 1/r as much, so the high shelf is
  *     20*log10(feedback) * (1/r - 1). Both lines share the feedback, so they
- *     share the shelf too. r for the highs runs from reverb_t60_hi_ratio_min at
- *     Tone 0 to reverb_t60_hi_ratio_max at Tone 1 (exponential); the lows use
+ *     share the shelf too. The highs' extra
+ *     loss is taken at Size's midpoint whatever Size is, so how fast the
+ *     sound darkens is Tone's alone. r for the highs runs from
+ *     reverb_t60_hi_ratio_min at Tone 0 to reverb_t60_hi_ratio_max at Tone 1 (exponential); the lows use
  *     reverb_t60_lo_ratio. Corners are unchanged (low fixed, high from Tone);
  *     r above 1 is a boost, still stable since the loop gain stays below 1.
  *     The shelf gains are worked out with the macros (velvet_reverb_recompute_
@@ -829,7 +831,11 @@ void velvet_reverb_recompute_macros(void)
             hi_r = TONE_FADE_RATIO_MIN * powf(reverb_t60_hi_ratio_max / TONE_FADE_RATIO_MIN, x * sqrtf(x));
             reverb_fb_high_shelf_hz += tone_fade * (TONE_FADE_HZ - reverb_fb_high_shelf_hz);
         }
-        t60_hs_db = mid_db * (1.0f / hi_r - 1.0f);
+        /* The highs' extra loss is so many dB a second whatever the decay, so
+         * only Tone sets how fast the sound darkens: what the ratio gives at
+         * the T60 of Size's midpoint. (Taken of the T60 itself, a longer decay
+         * would stay bright for longer too.) */
+        t60_hs_db = -60.0f * LOOP_T60_REF_S / (0.75f * T2_SPAN_MAX_S) * (1.0f / hi_r - 1.0f);
         float lo_r = reverb_t60_lo_ratio * powf(LOW_END_RATIO / reverb_t60_lo_ratio, reverb_low_end);
         const float lo_max = LOW_END_T60_MAX * mid_db * (-1.0f / (60.0f * LOOP_T60_REF_S));
         if (lo_r > 1.0f && lo_r > lo_max) lo_r = lo_max > 1.0f ? lo_max : 1.0f;
@@ -955,7 +961,6 @@ static float width_target = 1.0f, width_morph = 1.0f;   /* x REVERB_STEREO_WIDTH
 #define FEED_SEEK        (960 * REVERB_RATE_MULT)     /* 40 ms of places to land */
 #define FEED_SEEK_ROOM   (320 * REVERB_RATE_MULT)     /* a match looks this far either side */
 #define FEED_WAIT        8         /* blocks a jump can wait its turn (one search a block) */
-#define GRAIN_FOLD_GAIN  0.71f     /* -1.5 dB in energy: T2's first tap is damped less than those it stands in for */
 /* Grains: their share of the feed against the steady heads, how
  * many sound at once on average, and their length (SIZE). */
 static float grain_mix_target = 0.0f, grain_mix_morph = 0.0f;
@@ -963,6 +968,11 @@ static float grain_mix_target = 0.0f, grain_mix_morph = 0.0f;
 static float t2_fold_target = 0.0f, t2_fold_morph = 0.0f;
 static float grain_overlap = GRAIN_OVERLAP_MAX;
 static float grain_len_s = 0.1f;
+typedef struct {
+    float b0, b1, b2, a1, a2;
+    float z1, z2;
+} Biquad;
+
 /* A head: its delay at the block's start, di + df samples (split so it stays
  * exact far back), which changes by 1 - speed a sample, and that of the read
  * it is crossfading from. */
@@ -974,6 +984,8 @@ typedef struct {
     float phase, dphase;              /* through its window, and that a block (0: steady) */
     float amp;                        /* the gain the last block ended on */
     float l, r;
+    uint8_t dull;                     /* a grain old enough to need the shelf */
+    Biquad sl, sr;                    /* takes the highs its age has lost (t2_abs_db_s) */
 } FeedHead;
 static FeedHead feed_grain[FEED_HEADS], feed_steady;
 static int feed_grain_count;
@@ -1080,10 +1092,6 @@ static float predelay_a_morph;
 static float predelay_b_morph;
 
 /* ==== Output biquads ==== */
-typedef struct {
-    float b0, b1, b2, a1, a2;
-    float z1, z2;
-} Biquad;
 
 static Biquad hpf_L CCM_ATTR;
 static Biquad hpf_R CCM_ATTR;
@@ -3214,7 +3222,7 @@ static void recompute_eff_gains_t2(void)
     grain_weights(full, count, grain_pick);
     grain_pick_n = count;
     /* T2 gathered onto its first tap (GRAIN_FOLD_U), each side keeping its
-     * energy but for GRAIN_FOLD_GAIN. */
+     * energy. */
     if (t2_fold_morph > 0.0f) {
         const float c = t2_fold_morph;
         float el = 0.0f, er = 0.0f;
@@ -3226,8 +3234,8 @@ static void recompute_eff_gains_t2(void)
             el *= k; er *= k;
         }
         for (int t = 0; t < count; t++) {
-            const float gl = sqrtf((1.0f - c) * pre[t] * pre[t] + (t == 0 ? GRAIN_FOLD_GAIN * c * el : 0.0f));
-            const float gr = sqrtf((1.0f - c) * preR[t] * preR[t] + (t == 0 ? GRAIN_FOLD_GAIN * c * er : 0.0f));
+            const float gl = sqrtf((1.0f - c) * pre[t] * pre[t] + (t == 0 ? c * el : 0.0f));
+            const float gr = sqrtf((1.0f - c) * preR[t] * preR[t] + (t == 0 ? c * er : 0.0f));
             pre[t]  = full[t] < 0.0f ? -gl : gl;
             preR[t] = full[t] < 0.0f ? -gr : gr;
         }
@@ -4635,6 +4643,15 @@ static void feed_head_run(FeedHead *h, float amp, float *out_l, float *out_r)
         }
         feed_delay_step(&h->xdi, &h->xdf, slip);
     }
+    if (h->dull) {
+        Biquad fl = h->sl, fr = h->sr;
+        for (int n = 0; n < REVERB_BLOCK; n++) {
+            l[n] = biquad_process(&fl, l[n]);
+            r[n] = biquad_process(&fr, r[n]);
+        }
+        h->sl.z1 = fl.z1; h->sl.z2 = fl.z2;
+        h->sr.z1 = fr.z1; h->sr.z2 = fr.z2;
+    }
     const float step = (amp - h->amp) * (1.0f / (float)REVERB_BLOCK);
     float a = h->amp;
     for (int n = 0; n < REVERB_BLOCK; n++) {
@@ -4684,6 +4701,18 @@ static void feed_grain_start(float behind_s, float shifted, float scatter)
     if (d < near) d = near;
     h->di = (int32_t)d;
     h->df = d - (float)h->di;
+    /* As dull as the reverb's tail is at that age (the grain's middle), so a
+     * grain darkens with age as the taps it stands in for do. */
+    float age = d - 0.5f * travel;
+    if (age < 0.0f) age = 0.0f; else if (age > far) age = far;
+    float db = -t2_abs_db_s_morph * age * (1.0f / (float)REVERB_FS_HZ);
+    if (db < T2_ABS_FLOOR_DB) db = T2_ABS_FLOOR_DB;
+    if (db < -0.1f) {
+        const float w0 = TWO_PI_F * fb_hs_hz_morph / (float)REVERB_FS_HZ;
+        biquad_highshelf_cs(&h->sl, cosf(w0), sinf(w0) * 0.5f * 1.41421356f, db);
+        biquad_copy_coeffs(&h->sr, &h->sl);
+        h->dull = 1;
+    }
     const float a = 0.7853982f * (1.0f + GRAIN_SPREAD * scatter * (2.0f * grain_rand() - 1.0f));
     h->l = 1.41421356f * cosf(a);
     h->r = 1.41421356f * sinf(a);
