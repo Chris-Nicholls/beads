@@ -307,7 +307,8 @@ void velvet_reverb_apply_density_macro(float v);
  * repeats stay hidden, up to full sustain at the top. */
 void velvet_reverb_apply_size_macro   (float v);
 /* Grain length (Density's bottom half, see GRAIN_U), 0..1: GRAIN_LEN_MIN_S to
- * GRAIN_LEN_MAX_S, exponentially. */
+ * GRAIN_LEN_MAX_S, exponentially. Above it, the length of the pieces the
+ * shifted reverb is read in: short is tight, long looser and later. */
 void velvet_reverb_set_grain_size(float v);
 /* A random voltage on the grain length, a fresh one for each grain: amount is
  * how much of the knob's range it reaches, 0..1 spread evenly, 0..-1 mostly

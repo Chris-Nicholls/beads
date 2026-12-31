@@ -17,7 +17,10 @@
 //                       sets how far back a grain may start instead: from now
 //                       to 0.63 s ago
 //   SIZE knob           Grain length, 25 ms to 3 s, for the grains DENSITY
-//                       plays below 3 o'clock
+//                       plays below 3 o'clock. Above, the length of the pieces
+//                       the shifted reverb is read in, 30 to 300 ms: short is
+//                       tight, long looser and later. No effect there with
+//                       REVERB at zero
 //   Each knob's attenuverter and CV input go with it: TIME's set the space
 //   and decay, SIZE's the grain length.
 //   SHAPE knob          Tone, full bright at noon. Counter-clockwise dulls the
@@ -32,9 +35,9 @@
 //   modulation; with it unpatched the knob is an attenurandomizer, a random
 //   voltage in the CV's place, on the same parameter, deeper either side of
 //   noon. For TIME and SHAPE it is a random walk, fast clockwise and slow
-//   counter-clockwise. For SIZE each grain (DENSITY below 3 o'clock) draws its
-//   own as it starts: clockwise evenly spread, counter-clockwise mostly small
-//   with a few large. For PITCH, clockwise it is locked to intervals from the
+//   counter-clockwise. For SIZE each grain, or piece of the shifted reverb,
+//   draws its own as it starts: clockwise evenly spread, counter-clockwise
+//   mostly small with a few large. For PITCH, clockwise it is locked to intervals from the
 //   knob's pitch: each grain draws one as it starts, and the steady reverb
 //   every second or so. Octaves either way come in first, from a third of the
 //   way round also a fifth up, and from two thirds a fourth down (those that

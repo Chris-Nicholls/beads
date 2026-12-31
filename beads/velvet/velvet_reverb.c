@@ -940,7 +940,10 @@ static float width_target = 1.0f, width_morph = 1.0f;   /* x REVERB_STEREO_WIDTH
  * is then negative): it falls behind the write point by 1 + the speed, and
  * jumps back near it before it runs out of tape. A grain keeps the direction
  * it starts with. The 1x steady head is the feed itself, so
- * its reverse is the sustain loop's (see do_predelay). */
+ * its reverse is the sustain loop's (see do_predelay).
+ * SIZE sets the shifted steady head's run, the tape it plays between jumps
+ * (STEADY_RUN_MIN_S..MAX_S): what a grain's length is to it. How far behind
+ * the input it is, and so how late a new sound starts, varies by a run. */
 #define GRAIN_U          DENSITY_BUILD_U
 #define GRAIN_FADE_U     0.15f
 #define GRAIN_FOLD_U     (GRAIN_U - GRAIN_FADE_U)   /* 1:30 */
@@ -960,9 +963,13 @@ static float width_target = 1.0f, width_morph = 1.0f;   /* x REVERB_STEREO_WIDTH
 #define FEED_NEAR        8         /* samples a head stays behind the write point */
 #define FEED_REACH       ((int32_t)FEED_TAPE_SAMPLES - 1300 * REVERB_RATE_MULT)   /* and the furthest it goes */
 #define FEED_XFADE       (600 * REVERB_RATE_MULT)     /* 25 ms */
-#define FEED_JUMP        (6000 * REVERB_RATE_MULT)    /* 0.25 s, how far a head jumps back */
-#define FEED_SEEK        (960 * REVERB_RATE_MULT)     /* 40 ms of places to land */
+#define FEED_XFADE_MIN   (48 * REVERB_RATE_MULT)      /* 2 ms */
+#define FEED_JUMP        (6000 * REVERB_RATE_MULT)    /* 0.25 s, how far a grain jumps back */
+#define STEADY_RUN_MIN_S 0.03f     /* the same for the shifted steady head, from SIZE */
+#define STEADY_RUN_MAX_S 0.3f
+#define FEED_SEEK        (960 * REVERB_RATE_MULT)     /* 40 ms of places to land, at most */
 #define FEED_SEEK_ROOM   (320 * REVERB_RATE_MULT)     /* a match looks this far either side */
+#define STEADY_IDLE      0.001f    /* a slip so small that the head may as well stay near */
 #define FEED_WAIT        8         /* blocks a jump can wait its turn (one search a block) */
 /* Grains: their share of the feed against the steady heads, how
  * many sound at once on average, and their length (SIZE). */
@@ -984,7 +991,7 @@ typedef struct {
 typedef struct {
     int32_t di, xdi;
     float df, xdf, speed, xspeed;     /* speed < 0: backwards */
-    int32_t xleft;                    /* crossfade samples left */
+    int32_t xleft, xlen;              /* crossfade samples left, of how many */
     float corr;                       /* how well the two reads match, 0..1 */
     float base;                       /* a shifted grain's speed before the transport's; 0: 1x */
     float phase, dphase;              /* through its window, and that a block (0: steady) */
@@ -1001,6 +1008,7 @@ static float feed_plain_run;          /* the 1x steady head's gain, as the last 
 static float feed_grain_gain;         /* a grain's peak, smoothed */
 static float tape_depth = 0.0f;        /* wow and flutter's, 0..1, gliding (tape_step) */
 static float feed_step, feed_step_s;   /* its interval from PITCH, and how long it keeps it */
+static float feed_run_u;               /* SIZE's random voltage on its run, a new one each jump */
 static float feed_semis_run;          /* the shifted steady head's pitch, gliding */
 /* The shifted share of the energy (set_pitch_mix), and what grains draw their
  * places by. */
@@ -4520,6 +4528,7 @@ static void feed_heads_init(void)
     memset(feed_r, 0, FEED_TAPE_SAMPLES * sizeof(int16_t));
     memset(&feed_steady, 0, sizeof feed_steady);
     feed_steady.di = FEED_NEAR; feed_steady.speed = 1.0f;
+    feed_run_u = 0.0f;
     feed_steady.l = feed_steady.r = 1.0f;
     feed_grain_count = 0;
     feed_wr = 0;
@@ -4528,16 +4537,17 @@ static void feed_heads_init(void)
     feed_semis_run = pitch_semis_target;
 }
 
-/* The delay from lo to lo + FEED_SEEK whose surroundings, FEED_SEEK_ROOM
+/* The delay from lo to lo + width (FEED_SEEK at most) whose surroundings, FEED_SEEK_ROOM
  * either way, best match those of delay d; *corr is how well, 0..1. A coarse
  * pass on averages of SEEK_DEC samples, then a fine one around its best. The
  * cost is a block's burst: about 18,000 multiply-adds and 10,000 loads. */
 #define SEEK_DEC  6
 #define SEEK_N    (2 * FEED_SEEK_ROOM / SEEK_DEC / REVERB_RATE_MULT)
-static int32_t feed_seek(int32_t d, int32_t lo, float *corr)
+static int32_t feed_seek(int32_t d, int32_t lo, int32_t width, float *corr)
 {
-    enum { DEC = SEEK_DEC * REVERB_RATE_MULT, N = SEEK_N, C = FEED_SEEK / DEC };
-    float a[N], b[N + C];
+    enum { DEC = SEEK_DEC * REVERB_RATE_MULT, N = SEEK_N };
+    const int C = width / DEC;
+    float a[N], b[N + FEED_SEEK / DEC];
     float ea = 1.0f, e = 1.0f, best = -1.0f;
     uint32_t k = feed_wr - (uint32_t)d - (uint32_t)(N * DEC / 2);
     for (int i = 0; i < N; i++) {
@@ -4581,29 +4591,47 @@ static int32_t feed_seek(int32_t d, int32_t lo, float *corr)
 }
 
 /* Block start for one head: jumps if it is about to run off the tape (reach is
- * the furthest back it may go) and will still be sounding when it does. */
-static void feed_head_place(FeedHead *h, int32_t reach)
+ * the furthest back it may go) and will still be sounding when it does. Going
+ * up in pitch it jumps back by run, to the best match within width, with
+ * room for ahead, the speed it is gliding to. Returns 1 if it jumped. */
+static int feed_head_place(FeedHead *h, float ahead, int32_t reach, int32_t run, int32_t width)
 {
-    const float slip = 1.0f - h->speed;
+    const float slip = 1.0f - (h->speed > 0.0f && ahead > h->speed ? ahead : h->speed);
     /* Left far back by a pitch well above this one: comes near again. */
-    const int late = slip > -1.0f && h->di > reach + FEED_SEEK;
-    if (h->xleft > 0 || (slip == 0.0f && !late)) return;
+    const int late = slip > -1.0f && h->di > reach + width;
+    if (h->xleft > 0 || (slip == 0.0f && !late)) return 0;
     const float hurry = (slip < 0.0f ? -slip : slip) * (float)(FEED_XFADE + FEED_WAIT * REVERB_BLOCK);
     const float room = (slip < 0.0f ? (float)(h->di - FEED_NEAR) : (float)(reach - h->di)) + 1.0f;
-    if ((room > hurry && !late) || feed_sought) return;
-    if (h->dphase > 0.0f && (1.0f - h->phase) / h->dphase * (float)REVERB_BLOCK * fabsf(slip) <= room) return;
+    if ((room > hurry && !late) || feed_sought) return 0;
+    if (h->dphase > 0.0f && (1.0f - h->phase) / h->dphase * (float)REVERB_BLOCK * fabsf(slip) <= room) return 0;
     /* Above 2x it runs through the tape faster, so it jumps further back. */
-    const int32_t leap = slip < -2.0f ? 2 * FEED_JUMP : slip < -1.0f ? (int32_t)(-slip * (float)FEED_JUMP) : FEED_JUMP;
+    int32_t leap = slip < -2.0f ? 2 * run : slip < -1.0f ? (int32_t)(-slip * (float)run) : run;
+    if (leap < (int32_t)hurry + width) leap = (int32_t)hurry + width;    /* room to jump again */
     feed_sought = 1;
     /* A match cannot look past the write point: closer than that, one a little
      * further back stands in, shifted by the same at both ends. */
     const int32_t back = h->di < FEED_SEEK_ROOM ? FEED_SEEK_ROOM - h->di : 0;
-    int32_t lo = slip < 0.0f ? (late ? 0 : h->di) + leap - FEED_SEEK / 2 : FEED_NEAR + FEED_SEEK_ROOM;
-    /* Only the transport moves it: it needs room for that, not a long run. */
-    if (tape_depth > 0.0f && slip < 0.0f && slip > -0.1f) lo = FEED_NEAR + FEED_SEEK_ROOM;
-    if (lo > FEED_REACH - FEED_SEEK) lo = FEED_REACH - FEED_SEEK;
-    h->xdi = h->di; h->xdf = h->df; h->xspeed = h->speed; h->xleft = FEED_XFADE;
-    h->di = feed_seek(h->di + back, lo + back, &h->corr) - back;
+    int32_t lo = slip < 0.0f ? (late ? 0 : h->di) + leap - width / 2 : FEED_NEAR + FEED_SEEK_ROOM;
+    /* Only the transport moves it, or nothing: it needs no long run. */
+    if (slip < 0.0f && slip > (tape_depth > 0.0f ? -0.1f : -STEADY_IDLE)) lo = FEED_NEAR + FEED_SEEK_ROOM;
+    if (lo > FEED_REACH - width) lo = FEED_REACH - width;
+    h->xdi = h->di; h->xdf = h->df; h->xspeed = h->speed;
+    /* Shorter if a pitch jump has left it less room than that. */
+    h->xlen = FEED_XFADE;
+    if (slip < 0.0f && room < -slip * (float)FEED_XFADE) {
+        h->xlen = (int32_t)(room / -slip);
+        if (h->xlen < FEED_XFADE_MIN) h->xlen = FEED_XFADE_MIN;
+    }
+    h->xleft = h->xlen;
+    h->di = feed_seek(h->di + back, lo + back, width, &h->corr) - back;
+    return 1;
+}
+
+/* The most speed a head di behind the write point can take for n samples more. */
+static inline float feed_speed_cap(float speed, int32_t di, int32_t n)
+{
+    const float most = 1.0f + (float)(di > FEED_NEAR ? di - FEED_NEAR : 0) / (float)(n + REVERB_BLOCK);
+    return speed < most ? speed : most;
 }
 
 /* n samples from delay di + df on, at the given speed, both sides, by cubic
@@ -4699,10 +4727,11 @@ static void feed_head_run(FeedHead *h, float amp, float *out_l, float *out_r)
     if (h->xleft > 0) {
         float xl[REVERB_BLOCK], xr[REVERB_BLOCK];
         feed_read_dir(h->xdi, h->xdf, h->xspeed, xl, xr);
+        const float xstep = 1.0f / (float)h->xlen;
         for (int n = 0; n < REVERB_BLOCK; n++) {
             float u = 1.0f;
             if (h->xleft > 0) {
-                u = 1.0f - (float)h->xleft * (1.0f / (float)FEED_XFADE);
+                u = 1.0f - (float)h->xleft * xstep;
                 u = u * u * (3.0f - 2.0f * u);
                 h->xleft--;
             }
@@ -4930,18 +4959,39 @@ static void feed_heads_run(void)
 
     if (shift > 0.0f || feed_steady.amp > 0.0f) {
         FeedHead *h = &feed_steady;
+        float u = grain_size_u + feed_run_u;
+        u = u < 0.0f ? 0.0f : u > 1.0f ? 1.0f : u;
+        const int32_t run = (int32_t)(STEADY_RUN_MIN_S * (float)REVERB_FS_HZ * powf(STEADY_RUN_MAX_S / STEADY_RUN_MIN_S, u));
+        /* As wide a search, to its run, as a grain's, in whole SEEK_DECs. */
+        int32_t width = run * FEED_SEEK / FEED_JUMP;
+        width -= width % (SEEK_DEC * REVERB_RATE_MULT);
+        if (width > FEED_SEEK) width = FEED_SEEK;
         const float v = powf(2.0f, feed_semis_run * (1.0f / 12.0f)) * tape_speed;
         int back = h->speed < 0.0f;
         if (back != reverse_request && h->xleft == 0) {
             /* Turns round, over a crossfade from the old way. */
             back = !back;
             h->xdi = h->di; h->xdf = h->df; h->xspeed = h->speed; h->corr = 0.0f;
-            h->xleft = FEED_XFADE;
-            h->di = back ? FEED_NEAR + FEED_SEEK_ROOM : FEED_JUMP / 2;
+            h->xleft = h->xlen = FEED_XFADE;
+            h->di = back ? FEED_NEAR + FEED_SEEK_ROOM : FEED_NEAR + FEED_SEEK_ROOM + run / 2 +
+                    (v > 1.0f ? (int32_t)((v - 1.0f) * (float)(FEED_XFADE + FEED_WAIT * REVERB_BLOCK)) : 0);
         }
         h->speed = back ? -v : v;
         if ((h->xspeed < 0.0f) == back) h->xspeed = h->speed;
-        feed_head_place(h, back ? FEED_REACH : FEED_JUMP + FEED_SEEK_ROOM);
+        /* Going down it turns back after a run; backwards after four, or there
+         * would be too little of each piece to hear which way it plays. */
+        const float slip = 1.0f - h->speed;
+        int32_t reach = FEED_NEAR + FEED_SEEK_ROOM + width;
+        if (fabsf(slip) > STEADY_IDLE || tape_depth > 0.0f)
+            reach += (back ? 4 : 1) * run + (int32_t)(fabsf(slip) * (float)(FEED_XFADE + FEED_WAIT * REVERB_BLOCK));
+        if (reach > FEED_REACH) reach = FEED_REACH;
+        if (feed_head_place(h, back ? h->speed : powf(2.0f, st * (1.0f / 12.0f)) * tape_speed, reach, run, width))
+            feed_run_u = grain_random != 0.0f ? random_around(grain_size_u, grain_random) - grain_size_u : 0.0f;
+        /* The pitch may have leapt since a crossfade began. */
+        if (h->xleft > 0) {
+            h->speed = feed_speed_cap(h->speed, h->di, h->xleft);
+            h->xspeed = feed_speed_cap(h->xspeed, h->xdi, h->xleft);
+        }
         feed_head_run(&feed_steady, shift, out_l, out_r);
     }
 
@@ -4977,7 +5027,7 @@ static void feed_heads_run(void)
         FeedHead *h = &feed_grain[g];
         h->phase += h->dphase;
         if (h->base != 0.0f) h->speed = h->base * tape_speed;
-        feed_head_place(h, FEED_REACH);
+        feed_head_place(h, h->speed, FEED_REACH, FEED_JUMP, FEED_SEEK);
         feed_head_run(h, h->phase < 1.0f ? feed_grain_gain * sinf(PI_F * h->phase) : 0.0f, out_l, out_r);
         if (h->phase < 1.0f) {
             if (k != g) feed_grain[k] = *h;
